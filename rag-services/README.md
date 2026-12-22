@@ -1,4 +1,4 @@
-# RAG services 0.1.0
+# RAG services 0.1.1
 
 O Indexer e o Gateway são processos e imagens independentes. Ambos usam
 URLs internas configuráveis e rodam como UID/GID `10001:10001`.

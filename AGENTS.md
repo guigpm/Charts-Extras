@@ -13,3 +13,11 @@
   Para o piloto RAG, use `rag-services/README.md` e
   `rag-services/INSTALACAO.md`. As mudanças do catálogo continuam em sua
   própria memória e mapa.
+
+## Ordem de publicação
+
+1. Atualize o código e o arquivo de versão do projeto.
+2. Rode os testes e publique a branch. Crie uma tag anotada
+   `<projeto>-vX.Y.Z` e publique a tag.
+3. Acompanhe a CI e valide a imagem publicada para a arquitetura alvo.
+4. Só então atualize o ponteiro de `.extras` e o digest no chart.
