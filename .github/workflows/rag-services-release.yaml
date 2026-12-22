@@ -74,3 +74,40 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.release.outputs.version }}
+
+  verify-release:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: read
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify amd64 images and publish immutable references
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=${TAG#rag-services-}
+          for service in rag-indexer rag-gateway; do
+            image="ghcr.io/${GH_REPO,,}/$service:$version"
+            digest=$(docker buildx imagetools inspect "$image" | awk '$1 == "Digest:" { print $2; exit }')
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            reference="$image@$digest"
+            docker pull --platform linux/amd64 "$reference"
+            test "$(docker image inspect "$reference" --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
+            printf '%s\n' "$reference" >> images.txt
+          done
+          {
+            printf 'Verified OCI images for linux/amd64.\n\n'
+            printf '\x60\x60\x60text\n'
+            cat images.txt
+            printf '\x60\x60\x60\n'
+          } > release-notes.md
+          gh release create "$TAG" --verify-tag --title "RAG services ${version#v}" --notes-file release-notes.md images.txt
