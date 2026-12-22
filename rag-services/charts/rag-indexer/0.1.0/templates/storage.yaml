@@ -1,0 +1,14 @@
+{{- if or (not .Values.storage.stateHostPath) (lookup "v1" "PersistentVolumeClaim" .Release.Namespace (printf "%s-state" .Release.Name)) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .Release.Name }}-state
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: {{ .Values.storage.storageClass | quote }}
+  resources:
+    requests:
+      storage: {{ .Values.storage.size | quote }}
+{{- end }}

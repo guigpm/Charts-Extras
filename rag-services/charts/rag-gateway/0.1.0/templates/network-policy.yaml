@@ -1,0 +1,21 @@
+{{- if .Values.policy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "Allowed namespace is required" .Values.policy.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{ required "Allowed pod label key is required" .Values.policy.labelKey | quote }}: {{ required "Allowed pod label value is required" .Values.policy.labelValue | quote }}
+      ports:
+        - {port: 8000, protocol: TCP}
+{{- end }}

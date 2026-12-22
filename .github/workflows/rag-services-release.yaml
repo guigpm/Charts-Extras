@@ -1,0 +1,76 @@
+name: Test and publish RAG services
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['rag-services-v*']
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rag-services
+    permissions:
+      contents: read
+    services:
+      qdrant:
+        image: qdrant/qdrant:v1.21.0@sha256:2cbc4543e574deb7df55e41eea0acfe577765ed5c3eebd850e9b6000466aeb23
+        env:
+          QDRANT__SERVICE__API_KEY: integration-writer
+          QDRANT__SERVICE__READ_ONLY_API_KEY: integration-reader
+          QDRANT__TELEMETRY_DISABLED: 'true'
+        ports:
+          - 6333:6333
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install -r requirements-gateway.txt
+      - run: python -m unittest discover -s tests -v
+        env:
+          TEST_QDRANT_URL: http://127.0.0.1:6333
+
+  publish:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/rag-services-v')
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rag-services
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        service: [indexer, gateway]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check release version and package name
+        id: release
+        env:
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          SERVICE: ${{ matrix.service }}
+        run: |
+          grep -Ex '[0-9]+\.[0-9]+\.[0-9]+' VERSION
+          test "$TAG" = "rag-services-v$(cat VERSION)"
+          echo "version=v$(cat VERSION)" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${REPOSITORY,,}/rag-$SERVICE" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: rag-services
+          file: rag-services/Dockerfile.${{ matrix.service }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.release.outputs.image }}:${{ steps.release.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.release.outputs.version }}

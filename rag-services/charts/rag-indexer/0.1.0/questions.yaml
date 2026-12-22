@@ -1,0 +1,195 @@
+groups:
+- name: Image
+  description: Image configuration.
+- name: Endpoints
+  description: Endpoints configuration.
+- name: Settings
+  description: Settings configuration.
+- name: Resources
+  description: Resources configuration.
+- name: Policy
+  description: Policy configuration.
+- name: Storage
+  description: Storage configuration.
+questions:
+- variable: image
+  label: Image
+  group: Image
+  schema:
+    type: dict
+    attrs:
+    - variable: ref
+      label: Verified image reference
+      schema:
+        type: string
+        default: docker.io/library/rag-indexer:0.1.0
+        required: true
+    - variable: pullPolicy
+      label: Image pull policy
+      schema:
+        type: string
+        default: Never
+        enum:
+        - value: Never
+          description: Never
+        - value: IfNotPresent
+          description: IfNotPresent
+        - value: Always
+          description: Always
+    - variable: pullSecret
+      label: Registry pull Secret (optional)
+      schema:
+        type: string
+        default: ''
+- variable: endpoints
+  label: Endpoints
+  group: Endpoints
+  schema:
+    type: dict
+    attrs:
+    - variable: ollama
+      label: Internal Ollama URL
+      schema:
+        type: string
+        default: http://ollama-rag.ix-ollama-rag.svc.cluster.local:11434
+        required: true
+    - variable: qdrant
+      label: Internal Qdrant URL
+      schema:
+        type: string
+        default: http://qdrant.ix-qdrant.svc.cluster.local:6333
+        required: true
+    - variable: authSecret
+      label: Existing application Secret
+      schema:
+        type: string
+        default: rag-indexer-auth
+        required: true
+    - variable: caSecret
+      label: Optional trusted CA Secret (ca.crt)
+      schema:
+        type: string
+        default: ''
+- variable: settings
+  label: Settings
+  group: Settings
+  schema:
+    type: dict
+    attrs:
+    - variable: collection
+      label: Versioned Qdrant collection
+      schema:
+        type: string
+        default: mattioli_knowledge_v1
+        required: true
+    - variable: embedding
+      label: Ollama embedding model
+      schema:
+        type: string
+        default: bge-m3
+        required: true
+    - variable: dimensions
+      label: Embedding dimensions
+      schema:
+        type: int
+        default: 1024
+        min: 1
+    - variable: chunkSize
+      label: Chunk size (characters)
+      schema:
+        type: int
+        default: 1024
+        min: 1
+    - variable: chunkOverlap
+      label: Chunk overlap (characters)
+      schema:
+        type: int
+        default: 150
+        min: 0
+    - variable: scanInterval
+      label: Rescan interval (seconds)
+      schema:
+        type: int
+        default: 60
+        min: 1
+    - variable: batch
+      label: Embedding batch size
+      schema:
+        type: int
+        default: 16
+        min: 1
+    - variable: exclusions
+      label: Additional exclusions (JSON list of globs)
+      schema:
+        type: string
+        default: '[]'
+- variable: resources
+  label: Resources
+  group: Resources
+  schema:
+    type: dict
+    attrs:
+    - variable: cpu
+      label: CPU limit (cores)
+      schema:
+        type: int
+        default: 4
+        min: 1
+    - variable: memory
+      label: Memory limit (GiB)
+      schema:
+        type: int
+        default: 4
+        min: 1
+- variable: policy
+  label: Policy
+  group: Policy
+  schema:
+    type: dict
+    attrs:
+    - variable: enabled
+      label: Enable ingress NetworkPolicy
+      schema:
+        type: boolean
+        default: false
+- variable: storage
+  label: Storage
+  group: Storage
+  schema:
+    type: dict
+    attrs:
+    - variable: knowledgeClaim
+      label: Existing knowledge PVC (if no Host Path)
+      schema:
+        type: string
+        default: ''
+    - variable: knowledgeHostPath
+      label: Existing knowledge dataset (read-only)
+      schema:
+        type: hostpath
+        empty: true
+    - variable: repositoriesClaim
+      label: Optional existing repositories PVC
+      schema:
+        type: string
+        default: ''
+    - variable: repositoriesHostPath
+      label: Optional repositories dataset (read-only)
+      schema:
+        type: hostpath
+        empty: true
+    - variable: stateHostPath
+      label: Existing indexer dataset (optional, writable)
+      schema:
+        type: hostpath
+        empty: true
+    - variable: storageClass
+      label: Indexer state PVC class
+      schema:
+        type: string
+        default: openebs-zfspv-default
+    - variable: size
+      label: Indexer state PVC size
+      schema:
+        type: string
+        default: 2Gi

@@ -1,0 +1,30 @@
+image:
+  ref: docker.io/library/rag-gateway:0.1.0
+  pullPolicy: Never
+  pullSecret: ''
+endpoints:
+  ollama: http://ollama-rag.ix-ollama-rag.svc.cluster.local:11434
+  qdrant: http://qdrant.ix-qdrant.svc.cluster.local:6333
+  authSecret: rag-gateway-auth
+  caSecret: ''
+settings:
+  collection: mattioli_knowledge_v1
+  embedding: bge-m3
+  dimensions: 1024
+  candidates: 20
+  topK: 5
+  context: 8192
+  maxOutput: 2048
+  secondary: ''
+  models: ''
+resources:
+  cpu: 4
+  memory: 4
+policy:
+  enabled: false
+  namespace: ''
+  labelKey: ''
+  labelValue: ''
+service:
+  type: ClusterIP
+  nodePort: 31800

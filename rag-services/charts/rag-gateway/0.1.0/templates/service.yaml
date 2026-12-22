@@ -1,0 +1,21 @@
+{{- if not (has .Values.service.type (list "ClusterIP" "NodePort")) }}
+{{- fail "Select ClusterIP or NodePort" }}
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+      {{- if eq .Values.service.type "NodePort" }}
+      {{- if or (lt (int .Values.service.nodePort) 30000) (gt (int .Values.service.nodePort) 32767) }}
+      {{- fail "NodePort must be between 30000 and 32767" }}
+      {{- end }}
+      nodePort: {{ int .Values.service.nodePort }}
+      {{- end }}

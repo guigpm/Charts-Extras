@@ -1,0 +1,31 @@
+image:
+  ref: docker.io/library/rag-indexer:0.1.0
+  pullPolicy: Never
+  pullSecret: ''
+endpoints:
+  ollama: http://ollama-rag.ix-ollama-rag.svc.cluster.local:11434
+  qdrant: http://qdrant.ix-qdrant.svc.cluster.local:6333
+  authSecret: rag-indexer-auth
+  caSecret: ''
+settings:
+  collection: mattioli_knowledge_v1
+  embedding: bge-m3
+  dimensions: 1024
+  chunkSize: 1024
+  chunkOverlap: 150
+  scanInterval: 60
+  batch: 16
+  exclusions: '[]'
+resources:
+  cpu: 4
+  memory: 4
+policy:
+  enabled: false
+storage:
+  knowledgeClaim: ''
+  knowledgeHostPath: ''
+  repositoriesClaim: ''
+  repositoriesHostPath: ''
+  stateHostPath: ''
+  storageClass: openebs-zfspv-default
+  size: 2Gi
