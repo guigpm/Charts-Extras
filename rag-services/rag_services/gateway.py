@@ -37,6 +37,7 @@ class Config:
         self.context = positive_env("CONTEXT_LENGTH", 8192)
         self.output = positive_env("MAX_OUTPUT_TOKENS", 2048)
         self.body_limit = positive_env("MAX_REQUEST_BYTES", 131072)
+        self.retrieval = os.getenv("RETRIEVAL_ENABLED", "true").lower() == "true"
         self.min_score = float(os.getenv("RETRIEVAL_MIN_SCORE", "0.3"))
         if self.top > self.candidates or self.context <= self.output or not -1 <= self.min_score <= 1:
             raise ValueError("Invalid retrieval or context limits")
@@ -46,8 +47,25 @@ class Config:
             "mattioli-dev": {"model": "qwen2.5-coder:7b"},
         }
         secondary = os.getenv("SECONDARY_OLLAMA_BASE_URL")
-        if secondary:
-            defaults["mattioli-reasoning"] = {"model": "gpt-oss:20b", "url": secondary}
+        self.secondary = None
+        if secondary and os.getenv("SECONDARY_OLLAMA_ENABLED", "true").lower() == "true":
+            self.secondary = endpoint(secondary)
+            if self.secondary == self.ollama:
+                raise ValueError("Secondary Ollama endpoint must differ from the primary")
+            alias = os.getenv("SECONDARY_OLLAMA_ALIAS", "mattioli-reasoning")
+            if not alias or alias in defaults:
+                raise ValueError("Secondary alias must be distinct from primary aliases")
+            defaults[alias] = {
+                "model": os.getenv("SECONDARY_OLLAMA_MODEL", "gpt-oss:20b"),
+                "url": self.secondary,
+                "context": positive_env("SECONDARY_CONTEXT_LENGTH", self.context),
+                "output": positive_env("SECONDARY_MAX_OUTPUT_TOKENS", self.output),
+            }
+        self.secondary_key = os.getenv("SECONDARY_OLLAMA_API_KEY", "")
+        self.secondary_timeout = httpx.Timeout(
+            positive_env("SECONDARY_INFERENCE_TIMEOUT", 120),
+            connect=positive_env("SECONDARY_CONNECT_TIMEOUT", 5),
+        )
         self.models = json.loads(os.getenv("MODELS_JSON", json.dumps(defaults)))
         if not isinstance(self.models, dict) or not self.models:
             raise ValueError("MODELS_JSON must be a nonempty alias map")
@@ -58,8 +76,11 @@ class Config:
             model["context"] = model.get("context", self.context)
             if type(model.get("supports_tools", True)) is not bool:
                 raise ValueError("supports_tools must be a boolean")
-            if type(model["context"]) is not int or model["context"] <= self.output:
+            model["output"] = model.get("output", self.output)
+            if (type(model["context"]) is not int or type(model["output"]) is not int
+                    or not 1 <= model["output"] < model["context"]):
                 raise ValueError("Alias context must exceed the output limit")
+
 
         keys = json.loads(os.environ["GATEWAY_KEYS_JSON"])
         if not isinstance(keys, dict) or not keys:
@@ -117,27 +138,30 @@ async def body(request):
     return data
 
 
-async def upstream(client, endpoint_url, path, *, data=None, key=None):
-    headers = {"api-key": key} if key else None
+async def upstream(client, endpoint_url, path, *, data=None, key=None, bearer=None, timeout=None, dependency="RAG"):
+    headers = {"api-key": key} if key else {}
+    if bearer:
+        headers["Authorization"] = f"Bearer {bearer}"
+    options = {"timeout": timeout} if timeout is not None else {}
     try:
         response = await client.request("GET" if data is None else "POST", endpoint_url + path,
-                                        headers=headers, json=data)
+                                        headers=headers, json=data, **options)
         response.raise_for_status()
         return response.json()
     except (httpx.HTTPError, ValueError) as error:
-        raise HTTPException(503, "RAG dependency unavailable") from error
+        raise HTTPException(503, f"{dependency} unavailable or returned an invalid response") from error
 
 
 async def retrieve(request, query, query_filter):
     config, client = request.app.state.config, request.app.state.client
     result = await upstream(client, config.ollama, "/api/embed",
-                            data={"model": config.embedding, "input": query, "truncate": False})
+                            data={"model": config.embedding, "input": query, "truncate": False}, dependency="Ollama embeddings")
     try:
         vector = vectors(result, 1, config.dimensions)[0]
     except (TypeError, ValueError, KeyError) as error:
         raise HTTPException(503, "Incompatible embedding response") from error
     result = await upstream(client, config.qdrant, f"/collections/{config.collection}/points/query",
-                            key=config.qdrant_key, data={
+                            key=config.qdrant_key, dependency="Qdrant", data={
                                 "query": vector, "filter": query_filter, "limit": config.candidates,
                                 "score_threshold": config.min_score, "with_payload": True,
                             })
@@ -211,11 +235,25 @@ def contextualize(data, sources, context, output):
     return references(selected)
 
 
-async def model_available(client, model):
+def model_options(config, model):
+    if model["url"] != config.secondary:
+        return {}
+    return {"bearer": config.secondary_key, "timeout": config.secondary_timeout}
+
+
+async def model_available(client, config, model):
+    items = await upstream(client, model["url"], "/v1/models", dependency="Inference Ollama",
+                           **model_options(config, model))
     try:
-        items = await upstream(client, model["url"], "/v1/models")
         return any(item["id"] in (model["model"], model["model"] + ":latest") for item in items["data"])
-    except (HTTPException, KeyError, TypeError):
+    except (KeyError, TypeError) as error:
+        raise HTTPException(503, "Inference Ollama returned an invalid model list") from error
+
+
+async def visible_model(client, config, model):
+    try:
+        return await model_available(client, config, model)
+    except HTTPException:
         return False
 
 
@@ -244,8 +282,18 @@ def create_app(configuration=None, transport=None):
     @app.get("/ready")
     async def ready(request: Request):
         cfg, client = app.state.config, app.state.client
-        await upstream(client, cfg.ollama, "/api/tags")
-        await upstream(client, cfg.qdrant, f"/collections/{cfg.collection}", key=cfg.qdrant_key)
+        if cfg.retrieval:
+            tags = await upstream(client, cfg.ollama, "/api/tags", timeout=4, dependency="Ollama embeddings")
+            if not any(item.get("name", item.get("model")) in (cfg.embedding, cfg.embedding + ":latest")
+                       for item in tags.get("models", [])):
+                raise HTTPException(503, "Embedding model unavailable")
+            details = await upstream(client, cfg.qdrant, f"/collections/{cfg.collection}",
+                                     key=cfg.qdrant_key, timeout=4, dependency="Qdrant")
+            vector_config = details.get("result", {}).get("config", {}).get("params", {}).get("vectors", {})
+            if vector_config.get("size") != cfg.dimensions or vector_config.get("distance") != "Cosine":
+                raise HTTPException(503, "Incompatible Qdrant collection")
+        else:
+            await upstream(client, cfg.ollama, "/api/tags", timeout=4, dependency="Primary Ollama")
         return {"status": "ready"}
 
     @app.get("/v1/models")
@@ -253,7 +301,7 @@ def create_app(configuration=None, transport=None):
         _, visible = auth(request)
         entries = [{"id": name, "object": "model", "created": 0, "owned_by": "rag-gateway"}
                    for name, model in app.state.config.models.items()
-                   if name in visible and await model_available(app.state.client, model)]
+                   if name in visible and await visible_model(app.state.client, app.state.config, model)]
         return {"object": "list", "data": entries}
 
     @app.post("/search")
@@ -287,20 +335,26 @@ def create_app(configuration=None, transport=None):
             raise HTTPException(400, "stream must be a boolean")
         if not model.get("supports_tools", True) and (data.get("tools") or data.get("functions")):
             raise HTTPException(400, "Selected alias does not support tools")
-        if not await model_available(client, model):
-            raise HTTPException(503, "Selected Ollama model is unavailable")
+        if not await model_available(client, cfg, model):
+            raise HTTPException(404, "Model is not installed on the selected Ollama backend")
 
         requested = data.pop("max_completion_tokens", data.get("max_tokens", cfg.output))
         if type(requested) is not int or requested < 1:
             raise HTTPException(400, "Output token limit must be positive")
-        output = min(requested, cfg.output)
+        output = min(requested, model["output"])
         data["model"] = model["model"]
         data["max_tokens"] = output
-        sources = await retrieve(request, query, filters)
+        sources = await retrieve(request, query, filters) if cfg.retrieval else []
         refs = contextualize(data, sources, model["context"], output)
+        retrieval_status = ("disabled" if not cfg.retrieval else "matched" if refs else
+                            "context_budget" if sources else "no_matches")
 
+        route = model_options(cfg, model)
+        headers = {"Authorization": f"Bearer {route['bearer']}"} if route.get("bearer") else None
+        timeout = {"timeout": route["timeout"]} if route else {}
         try:
-            outgoing = client.build_request("POST", model["url"] + "/v1/chat/completions", json=data)
+            outgoing = client.build_request("POST", model["url"] + "/v1/chat/completions",
+                                            headers=headers, json=data, **timeout)
             response = await client.send(outgoing, stream=stream)
         except httpx.HTTPError as error:
             raise HTTPException(503, "Inference backend unavailable") from error
@@ -310,7 +364,7 @@ def create_app(configuration=None, transport=None):
         if not stream:
             try:
                 result = response.json()
-                result.update(model=alias, rag_sources=refs)
+                result.update(model=alias, rag_sources=refs, rag_retrieval=retrieval_status)
                 return result
             except (ValueError, AttributeError) as error:
                 raise HTTPException(502, "Invalid inference response") from error
@@ -333,6 +387,7 @@ def create_app(configuration=None, transport=None):
                                     event["model"] = alias
                                 if not sent_references:
                                     event["rag_sources"] = refs
+                                    event["rag_retrieval"] = retrieval_status
                                     sent_references = True
                                 line = "data: " + json.dumps(event, ensure_ascii=False)
                         except ValueError:

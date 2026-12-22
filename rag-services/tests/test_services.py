@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 import httpx
 
 from rag_services.gateway import Config, create_app
-from rag_services.indexer import Client, Indexer
+from rag_services.indexer import Client, Indexer, ready
 
 
 def vector(text):
@@ -73,6 +73,18 @@ class IndexerTest(unittest.TestCase):
             file.unlink()
             indexer.scan("docs", "infra", root)
             self.assertEqual(qdrant.points, {})
+
+
+class ReadinessTest(unittest.TestCase):
+    def test_marker_must_be_present_and_recent(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder)
+            self.assertFalse(ready(path, 100, 1000))
+            marker = path / "last-success"
+            marker.touch()
+            os.utime(marker, (950, 950))
+            self.assertTrue(ready(path, 100, 1000))
+            self.assertFalse(ready(path, 100, 1051))
 
 
 class GatewayTest(unittest.TestCase):
@@ -136,6 +148,57 @@ class GatewayTest(unittest.TestCase):
             response = client.post("/search", headers=self.headers, json={"query": "secret", "scope": "private"})
             self.assertEqual(response.status_code, 403)
             self.assertEqual(self.requests, [])
+
+    def test_disabled_retrieval_never_queries_qdrant_in_chat(self):
+        with patch.dict(os.environ, {"RETRIEVAL_ENABLED": "false"}):
+            config = Config()
+
+        def backend(request):
+            self.assertEqual(request.url.host, "ollama")
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json={"data": [{"id": "qwen3:8b"}]})
+            self.assertEqual(request.url.path, "/v1/chat/completions")
+            return httpx.Response(200, json={"choices": []})
+
+        with TestClient(create_app(config, httpx.MockTransport(backend))) as gateway:
+            response = gateway.post("/v1/chat/completions", headers=self.headers, json=self.body)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["rag_retrieval"], "disabled")
+
+    def test_secondary_key_is_only_sent_to_secondary_and_no_fallback_occurs(self):
+        with patch.dict(os.environ, {
+            "MODELS_JSON": '{"main":{"model":"qwen3:8b"},"reason":{"model":"gpt-oss:20b","url":"http://secondary"}}',
+            "GATEWAY_KEYS_JSON": '{"client-key":{"scopes":["infra"]}}',
+            "SECONDARY_OLLAMA_BASE_URL": "http://secondary",
+            "SECONDARY_OLLAMA_API_KEY": "secondary-only",
+        }):
+            config = Config()
+        seen = []
+        available = True
+
+        def backend(request):
+            seen.append((request.url.host, request.url.path))
+            if request.url.host == "secondary":
+                self.assertEqual(request.headers["authorization"], "Bearer secondary-only")
+                if not available:
+                    return httpx.Response(503)
+                if request.url.path == "/v1/models":
+                    return httpx.Response(200, json={"data": [{"id": "gpt-oss:20b"}]})
+                return httpx.Response(200, json={"choices": []})
+            self.assertNotIn("authorization", request.headers)
+            return self.handler(request)
+
+        with TestClient(create_app(config, httpx.MockTransport(backend))) as gateway:
+            body = dict(self.body, model="reason")
+            response = gateway.post("/v1/chat/completions", json=body, headers=self.headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertIn(("ollama", "/api/embed"), seen)
+            self.assertIn(("secondary", "/v1/chat/completions"), seen)
+            available = False
+            seen.clear()
+            response = gateway.post("/v1/chat/completions", json=body, headers=self.headers)
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(seen, [("secondary", "/v1/models")])
 
     def test_dependency_failure_does_not_forward_chat(self):
         def unavailable(request):

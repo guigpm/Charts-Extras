@@ -1,4 +1,4 @@
-# RAG services 0.1.2
+# RAG services 0.1.3
 
 O Indexer e o Gateway são processos e imagens independentes. Ambos usam
 URLs internas configuráveis e rodam como UID/GID `10001:10001`.
@@ -101,3 +101,22 @@ as duas imagens GHCR para tags SemVer `vX.Y.Z` iguais ao arquivo
 `VERSION`. Verifique o digest publicado para `linux/amd64` antes de
 preencher as referências dos charts. Releases em registry privado precisam
 de credenciais de pull configuradas no namespace.
+
+## Verificações da versão 0.1.3
+
+O Indexer testa leitura das fontes, escrita de estado e embeddings reais
+antes de indexar. As falhas temporárias usam backoff limitado a 300
+segundos. A probe `python -m rag_services.indexer --ready` exige uma
+varredura recente. `READINESS_MAX_AGE` vale 600 segundos por padrão.
+
+O Gateway aceita `RETRIEVAL_ENABLED` para o chat e preserva `/search`
+como consulta explícita. O campo adicional `rag_retrieval` distingue
+busca desabilitada, ausência de resultados, limites de contexto e uso
+de fontes. Falhas de backend retornam erro.
+
+Para o backend secundário, configure URL, modelo, alias, contexto,
+limite de saída e timeouts com as variáveis `SECONDARY_OLLAMA_*`,
+`SECONDARY_CONTEXT_LENGTH`, `SECONDARY_MAX_OUTPUT_TOKENS`,
+`SECONDARY_CONNECT_TIMEOUT` e `SECONDARY_INFERENCE_TIMEOUT`. A
+credencial Bearer opcional `SECONDARY_OLLAMA_API_KEY` é enviada apenas
+à URL secundária selecionada. O roteamento segue o alias escolhido.

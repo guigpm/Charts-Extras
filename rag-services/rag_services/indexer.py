@@ -130,8 +130,20 @@ class Indexer:
             self.qdrant.request("PUT", self.base, {"vectors": {"size": self.dimensions, "distance": "Cosine"}})
             return
         config = info["result"]["config"]["params"]["vectors"]
-        if config.get("size") != self.dimensions or config.get("distance") != "Cosine":
+        if not isinstance(config, dict) or config.get("size") != self.dimensions or config.get("distance") != "Cosine":
             raise ValueError("Qdrant collection has incompatible vector settings")
+
+    def preflight(self, sources):
+        for source in sources:
+            try:
+                with os.scandir(source["path"]) as directory:
+                    next(directory, None)
+            except OSError as error:
+                raise PermissionError(f"Source {source['id']} must be mounted and readable by UID 10001") from error
+        probe = self.ollama.request("POST", "/api/embed", {
+            "model": self.embedding, "input": ["RAG startup check"], "truncate": False,
+        })
+        vectors(probe, 1, self.dimensions)
 
     def filter_document(self, source, path):
         return [
@@ -250,44 +262,80 @@ def sources_from_env():
     return sources
 
 
+def ready(state_path, max_age, now=None):
+    try:
+        timestamp = (state_path / "last-success").stat().st_mtime
+        return 0 <= (time.time() if now is None else now) - timestamp <= max_age
+    except OSError:
+        return False
+
+
+def failure_reason(error):
+    if isinstance(error, HTTPError):
+        return f"HTTP {error.code}"
+    if isinstance(error, PermissionError):
+        return "mount unavailable or permissions denied for UID 10001"
+    if isinstance(error, ValueError):
+        return "incompatible settings or embeddings"
+    return type(error).__name__
+
+
 def main():
     import argparse
     import fcntl
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--once", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true")
+    mode.add_argument("--ready", action="store_true")
     options = parser.parse_args()
+    state_path = Path(os.getenv("STATE_PATH", "/data"))
+    if options.ready:
+        return 0 if ready(state_path, positive_env("READINESS_MAX_AGE", 600)) else 1
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
     sources = sources_from_env()
-    state_path = Path(os.getenv("STATE_PATH", "/data"))
     interval = positive_env("SCAN_INTERVAL", 60)
     key = os.environ["QDRANT_API_KEY"]
     if not key:
         raise ValueError("QDRANT_API_KEY is required")
-    with (state_path / "indexer.lock").open("a") as lock:
+    try:
+        lock = (state_path / "indexer.lock").open("a")
+    except OSError:
+        LOG.error("state mount /data must allow UID/GID 10001 to write and open SQLite")
+        return 1
+    with lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        marker = state_path / "last-success"
+        marker.unlink(missing_ok=True)
         with closing(sqlite3.connect(state_path / "index.sqlite3")) as db:
             indexer = Indexer(db, Client(os.getenv("QDRANT_URL", QDRANT_DEFAULT), key),
                               Client(os.getenv("OLLAMA_BASE_URL", OLLAMA_DEFAULT)))
+            failures = 0
             while True:
                 success = True
                 try:
+                    if failures or not marker.exists():
+                        indexer.preflight(sources)
                     indexer.ensure_collection()
-                except (OSError, ValueError, KeyError) as error:
-                    LOG.error("collection check failed (%s)", type(error).__name__)
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    LOG.error("preflight for sources, Ollama or Qdrant failed: %s", failure_reason(error))
                     success = False
                 else:
                     for source in sources:
                         try:
                             indexer.scan(source["id"], source["scope"], Path(source["path"]))
-                        except (OSError, ValueError, KeyError) as error:
-                            LOG.error("scan failed source=%s (%s)", source["id"], type(error).__name__)
+                        except (OSError, ValueError, KeyError, TypeError) as error:
+                            LOG.error("scan failed for source=%s: %s", source["id"], failure_reason(error))
                             success = False
                 if success:
-                    (state_path / "last-success").touch()
+                    marker.touch()
+                    failures = 0
+                else:
+                    marker.unlink(missing_ok=True)
+                    failures = min(failures + 1, 6)
                 if options.once:
                     return 0 if success else 1
-                time.sleep(interval)
+                time.sleep(min(15 * (2 ** (failures - 1)), 300) if failures else interval)
 
 
 if __name__ == "__main__":
