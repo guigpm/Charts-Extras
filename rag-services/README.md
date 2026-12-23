@@ -120,3 +120,11 @@ limite de saída e timeouts com as variáveis `SECONDARY_OLLAMA_*`,
 `SECONDARY_CONNECT_TIMEOUT` e `SECONDARY_INFERENCE_TIMEOUT`. A
 credencial Bearer opcional `SECONDARY_OLLAMA_API_KEY` é enviada apenas
 à URL secundária selecionada. O roteamento segue o alias escolhido.
+
+## Harbor
+
+Após publicar o release no GHCR, a CI espelha as duas imagens OCI no
+projeto `rag` do Harbor. Veja a [configuração do espelho](../README.md#espelho-no-harbor).
+Para instalar pelo Harbor, use a referência verificada
+`harbor.mattioli.dev.br/rag/<imagem>:vX.Y.Z@sha256:<digest>` no chart e
+configure um Secret de pull se o projeto for privado.

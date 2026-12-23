@@ -19,3 +19,17 @@ Cada projeto usa tags anotadas da forma `<projeto>-vX.Y.Z`, por exemplo
 os testes. Em seguida publique a tag. Depois de confirmar o pipeline e
 o digest, registre o commit do submódulo e o digest na versão do chart.
 Mantenha as tags publicadas para rastrear a origem de cada release.
+
+## Espelho no Harbor
+
+Depois de verificar e publicar o release no GHCR, a CI copia as imagens
+`rag-indexer` e `rag-gateway` para `harbor.mattioli.dev.br/rag`, com as mesmas
+tags SemVer e digests. O espelho roda em um job próprio e permite repetir a
+cópia sem reconstruir as imagens. Os charts usam o GHCR como origem padrão.
+
+Em **Settings → Secrets and variables → Actions** do Charts-Extras, configure
+`HARBOR_USERNAME` e `HARBOR_TOKEN` com uma conta robô do projeto `rag` que tenha
+permissões de pull e push. O runner precisa acessar o Harbor por HTTPS com
+certificado confiável. Em **Actions → Mirror RAG images to Harbor → Run workflow**,
+informe uma tag publicada, como `rag-services-v0.1.3`, para copiar uma versão
+anterior ou repetir uma cópia. O job confere os digests no destino.

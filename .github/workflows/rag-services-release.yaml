@@ -111,3 +111,15 @@ jobs:
             printf '\x60\x60\x60\n'
           } > release-notes.md
           gh release create "$TAG" --verify-tag --title "RAG services ${version#v}" --notes-file release-notes.md images.txt
+
+  mirror-harbor:
+    needs: verify-release
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/rag-services-harbor.yaml
+    with:
+      release_tag: ${{ github.ref_name }}
+    secrets:
+      HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+      HARBOR_TOKEN: ${{ secrets.HARBOR_TOKEN }}
