@@ -33,3 +33,9 @@ permissões de pull e push. O runner precisa acessar o Harbor por HTTPS com
 certificado confiável. Em **Actions → Mirror RAG images to Harbor → Run workflow**,
 informe uma tag publicada, como `rag-services-v0.1.3`, para copiar uma versão
 anterior ou repetir uma cópia. O job confere os digests no destino.
+
+Se as imagens já foram publicadas no GHCR e o job de verificação falhar
+antes de criar o release, uma tag anotada `rag-services-verify-vX.Y.Z`
+na versão atual do workflow repete a verificação e o registro do release.
+A CI exige a tag original anotada e verifica o rótulo de versão das
+imagens existentes. A tag de verificação pula o build.

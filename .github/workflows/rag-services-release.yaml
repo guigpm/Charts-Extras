@@ -4,7 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: ['rag-services-v*']
+    tags: ['rag-services-v*', 'rag-services-verify-v*']
 
 jobs:
   test:
@@ -78,7 +78,12 @@ jobs:
             org.opencontainers.image.version=${{ steps.release.outputs.version }}
 
   verify-release:
-    needs: publish
+    needs: [test, publish]
+    if: >-
+      always() && needs.test.result == 'success' &&
+      (needs.publish.result == 'success' || startsWith(github.ref, 'refs/tags/rag-services-verify-v'))
+    outputs:
+      tag: ${{ steps.verify.outputs.tag }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -90,20 +95,27 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Verify amd64 images and publish immutable references
+        id: verify
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          TAG=${TAG/rag-services-verify-/rag-services-}
           version=${TAG#rag-services-}
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.type' | grep -x tag
           for service in rag-indexer rag-gateway; do
             image="ghcr.io/${GH_REPO,,}/$service:$version"
-            digest=$(docker buildx imagetools inspect "$image" | awk '$1 == "Digest:" { print $2; exit }')
+            echo "Inspecting $image"
+            digest=$(docker buildx imagetools inspect --raw "$image" | sha256sum | cut -d' ' -f1)
+            digest="sha256:$digest"
             [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
             reference="$image@$digest"
             docker pull --platform linux/amd64 "$reference"
             test "$(docker image inspect "$reference" --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
+            test "$(docker image inspect "$reference" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = "$version"
             printf '%s\n' "$reference" >> images.txt
           done
           {
@@ -112,7 +124,9 @@ jobs:
             cat images.txt
             printf '\x60\x60\x60\n'
           } > release-notes.md
-          gh release create "$TAG" --verify-tag --title "RAG services ${version#v}" --notes-file release-notes.md images.txt
+          echo "Registering verified release $TAG"
+          gh release create "$TAG" --repo "$GH_REPO" --verify-tag --title "RAG services ${version#v}" --notes-file release-notes.md images.txt
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
   mirror-harbor:
     needs: verify-release
@@ -121,7 +135,7 @@ jobs:
       packages: read
     uses: ./.github/workflows/rag-services-harbor.yaml
     with:
-      release_tag: ${{ github.ref_name }}
+      release_tag: ${{ needs.verify-release.outputs.tag }}
     secrets:
       HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
       HARBOR_TOKEN: ${{ secrets.HARBOR_TOKEN }}
