@@ -132,6 +132,7 @@ jobs:
 
   mirror-harbor:
     needs: verify-release
+    if: always() && needs.verify-release.result == 'success'
     permissions:
       contents: read
       packages: read
