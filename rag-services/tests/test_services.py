@@ -143,6 +143,21 @@ class GatewayTest(unittest.TestCase):
             self.assertIn('"rag_sources"', stream.text)
             self.assertIn("data: [DONE]\n\n", stream.text)
 
+    def test_context_overflow_reports_counts_without_exposing_content(self):
+        term = "confidential-example"
+        payload = dict(self.body, messages=[{"role": "user", "content": (term + " ") * 5000}])
+        with TestClient(create_app(Config(), httpx.MockTransport(self.handler))) as client:
+            with self.assertLogs("uvicorn.error.rag-gateway", level="INFO") as logs:
+                response = client.post("/v1/chat/completions", headers=self.headers, json=payload)
+        self.assertEqual(response.status_code, 400)
+        error = response.json()["error"]
+        self.assertEqual(error["code"], "context_length_exceeded")
+        self.assertEqual(error["available_input_tokens"], 6144)
+        self.assertGreater(error["estimated_input_tokens"], 6144)
+        self.assertEqual(error["output"], 2048)
+        self.assertNotIn(term, response.text + str(logs.output))
+        self.assertEqual([request.url.path for request in self.requests], ["/v1/models"])
+
     def test_scope_enforced_before_upstream_request(self):
         with TestClient(create_app(Config(), httpx.MockTransport(self.handler))) as client:
             response = client.post("/search", headers=self.headers, json={"query": "secret", "scope": "private"})

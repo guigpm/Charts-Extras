@@ -1,4 +1,4 @@
-# RAG services 0.1.3
+# RAG services 0.1.4
 
 O Indexer e o Gateway são processos e imagens independentes. Ambos usam
 URLs internas configuráveis e rodam como UID/GID `10001:10001`.
@@ -89,9 +89,10 @@ com efeito externo.
 
 ```sh
 python -m pip install -r requirements-gateway.txt
-python -m unittest discover -s tests -v
-docker build -f Dockerfile.indexer -t rag-indexer:0.1.0 .
-docker build -f Dockerfile.gateway -t rag-gateway:0.1.0 .
+python fetch_tokenizers.py /tmp/rag-tokenizers
+RAG_TOKENIZER_DIR=/tmp/rag-tokenizers python -m unittest discover -s tests -v
+docker build -f Dockerfile.indexer -t rag-indexer:0.1.4 .
+docker build -f Dockerfile.gateway -t rag-gateway:0.1.4 .
 ```
 
 A integração com Qdrant real usa somente uma instância **descartável**,
