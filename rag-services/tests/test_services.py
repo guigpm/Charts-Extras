@@ -158,6 +158,47 @@ class GatewayTest(unittest.TestCase):
         self.assertNotIn(term, response.text + str(logs.output))
         self.assertEqual([request.url.path for request in self.requests], ["/v1/models"])
 
+    def test_three_models_share_retrieval_but_implicit_grants_stay_legacy(self):
+        installed = {"mattioli-assistant": "qwen3:8b", "mattioli-dev": "qwen2.5-coder:7b",
+                     "mattioli-reasoning": "gpt-oss:20b", "mattioli-infra": "qwen3:8b"}
+        with patch.dict(os.environ, {
+            "MODELS_JSON": json.dumps({alias: {"model": model, "context": 8192 if model.startswith("gpt-oss") else 16384}
+                                       for alias, model in installed.items()}),
+            "IMPLICIT_MODEL_ALIASES": '["mattioli-infra","mattioli-dev"]',
+            "GATEWAY_KEYS_JSON": json.dumps({
+                "client-key": {"scopes": ["infra"], "models": [*installed, "retired"]},
+                "legacy": {"scopes": ["infra"]},
+            }),
+        }):
+            cfg = Config()
+        forward = []
+        discoveries = []
+
+        def backend(request):
+            if request.url.path == "/v1/models":
+                discoveries.append(request.url.host)
+                return httpx.Response(200, json={"data": [{"id": model} for model in set(installed.values())]})
+            if request.url.path == "/v1/chat/completions":
+                forward.append(json.loads(request.content)["model"])
+            return self.handler(request)
+
+        with TestClient(create_app(cfg, httpx.MockTransport(backend))) as client:
+            all_models = client.get("/v1/models", headers=self.headers).json()
+            self.assertEqual({item["id"] for item in all_models["data"]}, set(installed))
+            self.assertEqual(discoveries, ["ollama"])
+            legacy = {"Authorization": "Bearer legacy"}
+            legacy_models = client.get("/v1/models", headers=legacy).json()
+            self.assertEqual({item["id"] for item in legacy_models["data"]}, {"mattioli-infra", "mattioli-dev"})
+            self.assertEqual(client.post("/v1/chat/completions", headers=legacy,
+                                         json=dict(self.body, model="mattioli-reasoning")).status_code, 404)
+            for alias in list(installed)[:3]:
+                response = client.post("/v1/chat/completions", headers=self.headers,
+                                       json=dict(self.body, model=alias, stream=True))
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertIn('"tool_calls"', response.text)
+                self.assertIn('facts.md', response.text)
+            self.assertEqual(forward, [installed[alias] for alias in list(installed)[:3]])
+
     def test_scope_enforced_before_upstream_request(self):
         with TestClient(create_app(Config(), httpx.MockTransport(self.handler))) as client:
             response = client.post("/search", headers=self.headers, json={"query": "secret", "scope": "private"})
@@ -214,6 +255,8 @@ class GatewayTest(unittest.TestCase):
             response = gateway.post("/v1/chat/completions", json=body, headers=self.headers)
             self.assertEqual(response.status_code, 503)
             self.assertEqual(seen, [("secondary", "/v1/models")])
+            visible = gateway.get("/v1/models", headers=self.headers).json()
+            self.assertEqual([item["id"] for item in visible["data"]], ["main"])
 
     def test_dependency_failure_does_not_forward_chat(self):
         def unavailable(request):

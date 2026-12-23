@@ -1,4 +1,4 @@
-# RAG services 0.1.4
+# RAG services 0.1.5
 
 O Indexer e o Gateway são processos e imagens independentes. Ambos usam
 URLs internas configuráveis e rodam como UID/GID `10001:10001`.
@@ -129,3 +129,16 @@ projeto `rag` do Harbor. Veja a [configuração do espelho](../README.md#espelho
 Para instalar pelo Harbor, use a referência verificada
 `harbor.mattioli.dev.br/rag/<imagem>:vX.Y.Z@sha256:<digest>` no chart e
 configure um Secret de pull se o projeto for privado.
+
+## Aliases e descoberta no Gateway 0.1.5
+
+O chart envia os modelos e limites em `MODELS_JSON`. A variável
+`IMPLICIT_MODEL_ALIASES` limita grants legados que omitem `models` aos
+aliases anteriormente configurados. Conceda os novos aliases usando uma
+lista explícita em cada grant. Aliases removidos ficam indisponíveis sem
+impedir a inicialização do Gateway.
+
+A listagem consulta uma vez cada backend autorizado, em paralelo, com
+timeout de descoberta de cinco segundos. Backends indisponíveis são
+omitidos da listagem. Uma chamada direta a um alias de um backend
+indisponível responde HTTP 503.

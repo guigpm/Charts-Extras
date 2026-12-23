@@ -1,4 +1,5 @@
 """Authenticated OpenAI-compatible retrieval and Ollama proxy."""
+from asyncio import gather
 from contextlib import asynccontextmanager
 from hashlib import sha256
 import hmac
@@ -92,16 +93,19 @@ class Config:
         keys = json.loads(os.environ["GATEWAY_KEYS_JSON"])
         if not isinstance(keys, dict) or not keys:
             raise ValueError("GATEWAY_KEYS_JSON must map credentials to allowed scopes")
+        implicit = json.loads(os.getenv("IMPLICIT_MODEL_ALIASES", json.dumps(list(self.models))))
+        if not isinstance(implicit, list) or any(not isinstance(alias, str) for alias in implicit):
+            raise ValueError("IMPLICIT_MODEL_ALIASES must be a list of aliases")
         self.keys = []
         for key, grant in keys.items():
             if not key or not isinstance(grant, dict):
                 raise ValueError("Invalid API grant")
             scopes = grant.get("scopes")
-            models = grant.get("models", list(self.models))
+            models = grant.get("models", implicit)
             if (not isinstance(scopes, list) or not scopes or any(not isinstance(s, str) or not s for s in scopes)
-                    or not isinstance(models, list) or any(not isinstance(m, str) or m not in self.models for m in models)):
+                    or not isinstance(models, list) or any(not isinstance(m, str) or not m for m in models)):
                 raise ValueError("API grant scopes or aliases are invalid")
-            self.keys.append((sha256(key.encode()).digest(), set(scopes), set(models)))
+            self.keys.append((sha256(key.encode()).digest(), set(scopes), self.models.keys() & models))
 
 
 def auth(request):
@@ -239,20 +243,26 @@ def model_options(config, model):
     return {"bearer": config.secondary_key, "timeout": config.secondary_timeout}
 
 
-async def model_available(client, config, model):
-    items = await upstream(client, model["url"], "/v1/models", dependency="Inference Ollama",
-                           **model_options(config, model))
+async def backend_models(client, config, model):
+    options = model_options(config, model)
+    # Discovery should stay responsive when an optional inference host is down.
+    options["timeout"] = 5
+    items = await upstream(client, model["url"], "/v1/models", dependency="Inference Ollama", **options)
     try:
-        return any(item["id"] in (model["model"], model["model"] + ":latest") for item in items["data"])
+        return {item["id"] for item in items["data"]}
     except (KeyError, TypeError) as error:
         raise HTTPException(503, "Inference Ollama returned an invalid model list") from error
 
 
-async def visible_model(client, config, model):
+def model_installed(model, installed):
+    return model["model"] in installed or model["model"] + ":latest" in installed
+
+
+async def visible_backend(client, config, model):
     try:
-        return await model_available(client, config, model)
+        return await backend_models(client, config, model)
     except HTTPException:
-        return False
+        return set()
 
 
 def create_app(configuration=None, transport=None):
@@ -298,9 +308,14 @@ def create_app(configuration=None, transport=None):
     @app.get("/v1/models")
     async def models(request: Request):
         _, visible = auth(request)
+        cfg, client = app.state.config, app.state.client
+        routes = {name: model for name, model in cfg.models.items() if name in visible}
+        backends = {model["url"]: model for model in routes.values()}
+        inventories = dict(zip(backends, await gather(
+            *(visible_backend(client, cfg, model) for model in backends.values())
+        )))
         entries = [{"id": name, "object": "model", "created": 0, "owned_by": "rag-gateway"}
-                   for name, model in app.state.config.models.items()
-                   if name in visible and await visible_model(app.state.client, app.state.config, model)]
+                   for name, model in routes.items() if model_installed(model, inventories[model["url"]])]
         return {"object": "list", "data": entries}
 
     @app.post("/search")
@@ -334,7 +349,7 @@ def create_app(configuration=None, transport=None):
             raise HTTPException(400, "stream must be a boolean")
         if not model.get("supports_tools", True) and (data.get("tools") or data.get("functions")):
             raise HTTPException(400, "Selected alias does not support tools")
-        if not await model_available(client, cfg, model):
+        if not model_installed(model, await backend_models(client, cfg, model)):
             raise HTTPException(404, "Model is not installed on the selected Ollama backend")
 
         requested = data.pop("max_completion_tokens", data.get("max_tokens", model["output"]))
