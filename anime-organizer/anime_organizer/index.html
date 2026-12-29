@@ -37,6 +37,7 @@ small,p{overflow-wrap:anywhere}
 <button id="simulation-more" hidden>Ver mais resultados</button>
 </section>
 <section data-test-hidden><h2>Central de Resolução</h2><div id="approvals"></div></section>
+<section><h2>Inclusões e exclusões</h2><div id="content-decisions"></div></section>
 <section><h2>Triagem dos downloads</h2><div id="downloads"></div></section>
 <section><h2>Inventário da biblioteca</h2><div id="inventory"></div></section>
 <section data-test-hidden><h2>Regras aprendidas</h2><div id="rules"></div></section>
@@ -66,15 +67,27 @@ function field(form, label, name, value, type='text') {
   if (type !== 'checkbox') input.value = value ?? '';
   return input;
 }
+const contentLabels = {unknown:'Deixar para revisão', anime_episode:'Incluir episódio de anime',
+  anime_movie:'Incluir filme de anime', anime_special:'Incluir especial de anime',
+  non_anime_movie:'Excluir filme que não é anime', non_anime_series:'Excluir série que não é anime'};
+function contentControls(row, parent) {
+  if (!/\.(mkv|mp4|webm|avi|mov|m4v|ts)$/i.test(row.path) || ['game','software','auxiliary','archive'].includes(row.category)) return;
+  const select = element('select','',element('label','Classificação',parent));
+  for (const [category,label] of Object.entries(contentLabels)) element('option',label,select).value = category;
+  select.value = contentLabels[row.category] ? row.category : 'unknown';
+  const save = element('button','Salvar classificação',parent);
+  save.type = 'button';
+  save.onclick = () => act('/api/content-decisions',{source:row.source,path:row.path,category:select.value});
+}
 async function refresh() {
-  const [status, pending, library, tasks, downloads, inventory, rules] = await Promise.all(
-    ['/api/status','/api/approvals','/api/animes','/api/tasks','/api/downloads','/api/inventory','/api/rules'].map(path => api(path))
+  const [status, pending, library, tasks, downloads, inventory, rules, decisions] = await Promise.all(
+    ['/api/status','/api/approvals','/api/animes','/api/tasks','/api/downloads','/api/inventory','/api/rules','/api/content-decisions'].map(path => api(path))
   );
   const counts = status.files.map(row => row.status + ' ' + row.count).join(' · ');
   document.querySelectorAll('[data-operational],[data-test-hidden]').forEach(node => node.hidden = status.dry_run);
   byId('status').textContent = (status.dry_run ? 'TESTE ativo · sem cópias'  : 'Gravação habilitada') + (counts ? ' · ' + counts : '');
   byId('sync').hidden = !status.rag;
-  for (const id of ['approvals','library','tasks','downloads','inventory','rules']) byId(id).replaceChildren();
+  for (const id of ['approvals','library','tasks','downloads','inventory','rules','content-decisions']) byId(id).replaceChildren();
   for (const row of (status.dry_run ? [] : pending)) {
     const card = element('article', '', byId('approvals'));
     element('p', row.path, card);
@@ -183,8 +196,15 @@ async function refresh() {
     };
   }
   if (!pending.length) element('p','Nenhum arquivo aguardando aprovação.',byId('approvals'));
+  for (const row of decisions) {
+    const card = element('article','',byId('content-decisions'));
+    element('p',row.path,card);
+    contentControls(row,card);
+  }
   for (const row of downloads) {
-    element('p',row.category+' · '+row.path+' · '+row.reason,byId('downloads'));
+    const card = element('article','',byId('downloads'));
+    element('p',row.category+' · '+row.path+' · '+row.reason,card);
+    if (!status.dry_run) contentControls(row,card);
     if (row.category === 'archive' && row.reason !== 'archive_members_reviewed') {
       element('p',row.path+' · '+row.reason,byId('approvals'));
     }
@@ -236,6 +256,7 @@ async function loadSimulation(append=false) {
     element('strong',(resultStatus[row.status] || row.status) + ' · ' + row.path,card);
     if (row.destination) element('p','Destino previsto: /library/' + row.destination,card);
     element('small',resultReason[row.reason] || row.reason,card);
+    contentControls(row,card);
   }
   simulationOffset += report.items.length;
   const total = report.summary.reduce((sum,row) => sum + row.count,0);
@@ -246,7 +267,7 @@ async function loadSimulation(append=false) {
 }
 byId('simulation-more').onclick = () => loadSimulation(true).catch(error => byId('notice').textContent = error.message);
 async function act(path, body={}) {
-  try { await api(path, body); await refresh(); await loadSimulation(); byId('notice').textContent = 'Operação registrada.'; }
+  try { await api(path, body); await refresh(); await loadSimulation(); byId('notice').textContent = path === '/api/content-decisions' ? 'Classificação salva. Faça uma nova varredura para atualizar a fila operacional.' : 'Operação registrada.'; }
   catch(error){byId('notice').textContent = error.message;}
 }
 document.querySelectorAll('[data-op]').forEach(button => button.onclick = () => act(button.dataset.op));

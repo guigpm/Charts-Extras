@@ -50,6 +50,13 @@ class Classification(BaseModel):
     category: Literal["non_anime_movie", "non_anime_series", "game", "software", "archive", "auxiliary", "unknown"] = "unknown"
 
 
+class ContentDecision(BaseModel):
+    source: str = Field(max_length=512)
+    path: str = Field(max_length=4096)
+    category: Literal["unknown", "anime_episode", "anime_movie", "anime_special",
+                      "non_anime_movie", "non_anime_series"]
+
+
 class RuleUpdate(BaseModel):
     pattern: str = Field(min_length=1, max_length=512)
     action: Literal["save", "enable", "disable", "delete"]
@@ -85,7 +92,7 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             ocr_frames=int(os.getenv("OCR_FRAMES", "0")),
             ocr_minimum=int(os.getenv("OCR_MINIMUM", "24")),
             ocr_confidence=int(os.getenv("OCR_CONFIDENCE", "65")),
-            excluded=os.getenv("EXCLUDED_TITLES", "Meu Malvado Favorito,Despicable Me,Supernatural,The Big Bang Theory"),
+            excluded=os.getenv("EXCLUDED_TITLES", ""),
             similarity_weight=float(os.getenv("SIMILARITY_WEIGHT", "0.92")),
             archive_formats=os.getenv("ARCHIVE_FORMATS", ""),
             archive_bytes=int(os.getenv("ARCHIVE_MAX_BYTES", str(16 * 1024**3))),
@@ -183,6 +190,17 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         return state.rows("""SELECT source,path,category,reason,evidence FROM downloads
                              WHERE ?='' OR category=? ORDER BY updated DESC,path LIMIT 100 OFFSET ?""",
                           (category, category, max(0, offset)))
+
+    @app.get("/api/content-decisions")
+    def content_decisions(state: Organizer = Depends(auth)):
+        return state.rows("SELECT source,path,category FROM content_decisions ORDER BY updated DESC LIMIT 100")
+
+    @app.post("/api/content-decisions", status_code=202)
+    def classify_content(decision: ContentDecision, state: Organizer = Depends(auth)):
+        try:
+            return {"id": state.classify_content(decision.source, decision.path, decision.category)}
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
 
     @app.get("/api/inventory")
     def inventory(offset: int = 0, state: Organizer = Depends(auth)):

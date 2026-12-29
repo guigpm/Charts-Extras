@@ -144,11 +144,35 @@ class OrganizerTest(unittest.TestCase):
         self.assertEqual(rules["year"], 2015)
         self.assertFalse(rules["allow_unverified"])
 
+    def test_movie_classification_from_test_results_is_reversible_and_never_copies(self):
+        film = self.source / "Movie - Feature.mkv"
+        film.write_bytes(b"film fixture")
+        app = self.organizer()
+        app.enqueue("scan")
+        app.step()
+        initial = next(item for item in app.simulation_report()["items"] if item["path"] == film.name)
+        self.assertEqual(initial["category"], "unknown")
+        app.classify_content(str(self.source), film.name, "non_anime_movie")
+        app.step()
+        result = next(item for item in app.simulation_report()["items"] if item["path"] == film.name)
+        self.assertEqual((result["category"], result["status"]), ("non_anime_movie", "excluded"))
+        app.classify_content(str(self.source), film.name, "anime_movie")
+        app.step()
+        self.assertEqual(list(self.library.iterdir()), [])
+        operational = self.organizer(dry=False, auto=True)
+        operational.scan()
+        row = operational.rows("SELECT id,suggestion FROM files WHERE path=?", (film.name,))[0]
+        self.assertEqual(json.loads(row["suggestion"])["kind"], "movie")
+        operational.approve(row["id"], dict(self.decision, kind="movie", episode=None, year=2015,
+                                            original_title="Feature", confirm_anime=False))
+        self.assertTrue((self.library / "Anime/S0/Anime - S00E2015 - Feature.mkv").is_file())
+
     def test_mixed_source_classifies_and_requires_anime_confirmation(self):
         for name in ("Supernatural S01E01.mkv", "The Big Bang Theory S01E01.mkv", "Meu Malvado Favorito.mkv",
                      "Game.nsp", "Setup.exe", "sample.jpg", "Incomplete.mkv.!qB"):
             (self.source / name).write_bytes(b"fixture")
-        app = self.organizer(dry=False, auto=True)
+        app = Organizer(self.data, [self.source], self.library, dry=False, automatic=True, stability=0, min_bytes=1,
+                        excluded="Meu Malvado Favorito,Supernatural,The Big Bang Theory")
         app.scan()
         categories = {row["path"]: row["category"] for row in app.rows("SELECT path,category FROM downloads")}
         self.assertEqual(categories["Supernatural S01E01.mkv"], "non_anime_series")

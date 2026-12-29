@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS downloads (
   source TEXT NOT NULL, path TEXT NOT NULL, category TEXT NOT NULL, reason TEXT NOT NULL,
   evidence TEXT NOT NULL, updated INTEGER NOT NULL DEFAULT (unixepoch()), PRIMARY KEY(source, path)
 );
+CREATE TABLE IF NOT EXISTS content_decisions (
+  source TEXT NOT NULL, path TEXT NOT NULL, category TEXT NOT NULL,
+  updated INTEGER NOT NULL DEFAULT (unixepoch()), PRIMARY KEY(source,path)
+);
 CREATE TABLE IF NOT EXISTS inventory (
   id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL,
   title_key TEXT NOT NULL, release_group TEXT NOT NULL, metadata TEXT NOT NULL
@@ -70,7 +74,7 @@ class Organizer:
                  dry=True, automatic=False, checksum=True,
                  specials_dir="S0", movies_in_specials=True, movie_year_number=True,
                  preserve_existing=True, movie_collision="ask", ocr_frames=0, ocr_minimum=24, ocr_confidence=65,
-                 excluded="Meu Malvado Favorito,Despicable Me,Supernatural,The Big Bang Theory",
+                 excluded="",
                  similarity_weight=0.92, archive_formats="", archive_bytes=16 * 1024**3,
                  archive_reserve=2 * 1024**3, archive_timeout=120, temporary="/tmp", torrents=None):
         self.database = Path(data) / "organizer.sqlite3"
@@ -189,6 +193,32 @@ class Organizer:
                           updated=unixepoch()""",
                        (str(root), str(path), category, reason, json.dumps(evidence or {})))
 
+    def classify_content(self, source, path, category):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            known = db.execute("""SELECT 1 FROM downloads WHERE source=? AND path=?
+                                  UNION SELECT 1 FROM simulation_results WHERE source=? AND path=?""",
+                               (source, path, source, path)).fetchone()
+            relative = Path(path.rsplit(" :: ", 1)[-1])
+            if not known or relative.suffix.lower() not in self.videos:
+                raise ValueError("Select a video from the analysis results")
+            if category == "unknown":
+                db.execute("DELETE FROM content_decisions WHERE source=? AND path=?", (source, path))
+            else:
+                db.execute("""INSERT INTO content_decisions(source,path,category) VALUES (?,?,?)
+                              ON CONFLICT(source,path) DO UPDATE SET category=excluded.category,updated=unixepoch()""",
+                           (source, path, category))
+            if not self.dry:
+                db.execute("""UPDATE files SET status='blocked' WHERE source=? AND path=?
+                              AND status IN ('pending','ignored')""", (source, path))
+            db.execute("INSERT INTO history(event,detail) VALUES ('content_classified',?)",
+                       (json.dumps({"source": source, "path": path, "category": category}),))
+        return self.enqueue("scan", dry=True) if self.dry else None
+
+    def content_decision(self, source, path):
+        rows = self.rows("SELECT category FROM content_decisions WHERE source=? AND path=?", (str(source), str(path)))
+        return rows[0]["category"] if rows else None
+
     def scan(self, dry=False):
         self.inventory()
         torrents = self.torrents.fetch() if self.torrents else None
@@ -203,7 +233,11 @@ class Organizer:
                     category, reason = triage.classify(relative, self.videos, self.subtitles, self.excluded)
                     torrent, blocked = self.torrents.evidence(root, relative, torrents) if self.torrents else (None, None)
                     context = {"parent": str(relative.parent), "torrent": torrent}
-                    if blocked and category in {"archive", "unknown"}:
+                    manual = self.content_decision(root, relative) if category == "unknown" else None
+                    if manual and manual not in triage.ANIME:
+                        self.record(root, relative, manual, "admin_excluded", context)
+                        self.block_pending(root, relative)
+                    elif blocked and category in {"archive", "unknown"}:
                         self.record(root, relative, category, blocked, context)
                         self.block_pending(root, relative)
                     elif reason == "anime_identity_unconfirmed":
@@ -368,6 +402,11 @@ class Organizer:
 
     def inspect(self, source, root, path, dry, *, packed=None, torrent=None):
         display = f"{packed['archive']} :: {path}" if packed else str(path)
+        manual = self.content_decision(source, display)
+        if manual and manual not in triage.ANIME:
+            self.record(source, display, manual, "admin_excluded")
+            self.block_pending(source, display)
+            return
         context = {"parent": str(path.parent), "torrent": torrent}
         try:
             with media.regular(root, path) as handle:
@@ -408,16 +447,22 @@ class Organizer:
         if rules:
             kind = decision.get("kind", "episode")
             classification = {"episode": "anime_episode", "movie": "anime_movie"}.get(kind, "anime_special")
+        if manual:
+            classification = manual
+            kind = {"anime_episode": "episode", "anime_movie": "movie", "anime_special": "special"}[manual]
+            decision.update(kind=kind)
+            if kind != "episode":
+                decision.update(season=0, episode=None if kind == "movie" else decision.get("episode"))
         candidates = triage.proposal(path, self.candidate_rows(path), self.similarity_weight)
         context.update(candidates=candidates, rule=rules[0]["pattern"] if rules else None)
         context["conflicts"] = [
-            *([] if rules else ["anime_identity_unconfirmed"]),
+            *([] if rules or manual else ["anime_identity_unconfirmed"]),
             *([] if decision.get("season") is not None else ["season_unconfirmed"]),
             *([] if decision.get("episode") else ["episode_unconfirmed"]),
             *([] if any(item["confirmed"] for item in evidence) else ["subtitle_unconfirmed"]),
             *(["multiple_matches"] if len(candidates) > 1 else []),
         ]
-        self.record(source, display, classification, "learned_rule" if rules else "review_required", context)
+        self.record(source, display, classification, "admin_classified" if manual else "learned_rule" if rules else "review_required", context)
         for item in evidence:
             if item["type"] == "external" and item["confirmed"] and rules:
                 subtitle_path = path.parent / item["name"]
@@ -434,7 +479,7 @@ class Organizer:
                 RETURNING id
             """, (source, display, json.dumps(mark), json.dumps(decision), json.dumps(evidence), actual[2], classification,
                   json.dumps(context), json.dumps({**packed, "member": str(path)}) if packed else None)).fetchone()
-        if row and decision and self.automatic and rules and not dry and not packed and any(item["confirmed"] for item in evidence):
+        if row and decision and self.automatic and rules and not dry and not packed and not manual and any(item["confirmed"] for item in evidence):
             try:
                 self.approve(row["id"], decision)
             except (OSError, ValueError) as error:
@@ -563,13 +608,22 @@ class Organizer:
             if not row:
                 raise ValueError("File is not pending")
             classified_path = Path(json.loads(row["packed"])["member"] if row["packed"] else row["path"])
+            manual = db.execute("SELECT category FROM content_decisions WHERE source=? AND path=?",
+                                (row["source"], row["path"])).fetchone()
+            if manual and manual["category"] not in triage.ANIME:
+                raise ValueError("This video was excluded in the content list")
             category, reason = triage.classify(classified_path, self.videos, self.subtitles, self.excluded)
             if reason != "anime_identity_unconfirmed":
                 raise ValueError("This content is excluded by the current classification policy")
             applied = json.loads(row["context"]).get("rule")
             active = applied and db.execute("SELECT 1 FROM rules WHERE pattern=? AND active=1", (applied,)).fetchone()
-            if (row["classification"] not in triage.ANIME or not active) and not decision.get("confirm_anime"):
+            if (row["classification"] not in triage.ANIME or not active) and not decision.get("confirm_anime") and not manual:
                 raise ValueError("Confirm that the content is anime before copying")
+            if manual:
+                expected = {"anime_episode": "episode", "anime_movie": "movie"}.get(manual["category"])
+                actual = decision.get("kind", "episode")
+                if (expected and actual != expected) or (not expected and actual in {"episode", "movie"}):
+                    raise ValueError("Use the content type selected in the content list")
             placement = self.placement(db, classified_path, decision)
             destination = placement.destination
             title, folder = destination.parts[:2]
