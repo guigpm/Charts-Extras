@@ -39,3 +39,9 @@ antes de criar o release, uma tag anotada `rag-services-verify-vX.Y.Z`
 na versão atual do workflow repete a verificação e o registro do release.
 A CI exige a tag original anotada e verifica o rótulo de versão das
 imagens existentes. A tag de verificação pula o build.
+
+## Anime Organizer
+
+O [Anime Organizer](anime-organizer/README.md) organiza cópias de mídia com
+revisão administrativa e exporta Markdown para o RAG Indexer. Releases
+usam a tag anotada `anime-organizer-vX.Y.Z` e publicam OCI para amd64.

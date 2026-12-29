@@ -1,0 +1,54 @@
+name: Test and publish Anime Organizer
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - anime-organizer/**
+      - .github/workflows/anime-organizer-release.yaml
+    tags: ['anime-organizer-v*']
+  pull_request:
+    paths:
+      - anime-organizer/**
+      - .github/workflows/anime-organizer-release.yaml
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build amd64 and test with FFmpeg
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 -t anime-organizer:test anime-organizer
+          docker run --rm --network none --entrypoint python \
+            -v "$PWD/anime-organizer/tests:/tests:ro" anime-organizer:test -m unittest discover -s /tests -v
+      - uses: docker/login-action@v3
+        if: startsWith(github.ref, 'refs/tags/anime-organizer-v')
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish and verify manifest
+        if: startsWith(github.ref, 'refs/tags/anime-organizer-v')
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version=$(cat anime-organizer/VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$TAG" = "anime-organizer-v$version"
+          image="ghcr.io/${GH_REPO,,}/anime-organizer:v$version"
+          docker tag anime-organizer:test "$image"
+          docker push "$image"
+          digest=$(docker buildx imagetools inspect --raw "$image" | sha256sum | cut -d' ' -f1)
+          reference="$image@sha256:$digest"
+          docker pull --platform linux/amd64 "$reference"
+          test "$(docker image inspect "$reference" --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
+          printf '%s\n' "$reference" > images.txt
+          gh release create "$TAG" --repo "$GH_REPO" --verify-tag --title "Anime Organizer $version" --notes-file images.txt images.txt

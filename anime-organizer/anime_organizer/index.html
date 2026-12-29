@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mattioli Anime Organizer</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui;background:#151820;color:#eef2fb}
+body{margin:auto;max-width:72rem;padding:2rem 1rem}
+header{border-bottom:1px solid #485267;padding-bottom:1rem}
+section,article{margin-block:1rem}
+article{background:#242b39;padding:1rem;border-radius:.6rem}
+button,input{font:inherit;border:1px solid #5c6984;border-radius:.35rem;padding:.35rem .65rem}
+button{background:#303c59;color:#fff;cursor:pointer}
+button:focus-visible,input:focus-visible{outline:2px solid #8bc8fa}
+input{background:#171e2d;color:#fff;max-width:100%;box-sizing:border-box}
+label{display:inline-flex;gap:.4rem;align-items:center;margin:.25rem}
+summary{cursor:pointer}
+small,p{overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<header>
+<h1>Mattioli Anime Organizer</h1>
+<p id="status" role="status"></p>
+<button data-op="/api/tasks/scan">Varrer origens</button>
+<button data-op="/api/tasks/dry-run">Simular</button>
+<button data-op="/api/rag/sync" id="sync">Exportar Markdown</button>
+<button id="refresh">Atualizar</button>
+</header>
+<p id="notice" role="alert"></p>
+<section><h2>Aprovações</h2><div id="approvals"></div></section>
+<section><h2>Biblioteca</h2><div id="library"></div></section>
+<section><h2>Tarefas</h2><div id="tasks"></div></section>
+<script>
+const byId = id => document.getElementById(id);
+async function api(path, data) {
+  const response = await fetch(path, data === undefined ? {} : {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)
+  });
+  const value = await response.json();
+  if (!response.ok) throw new Error(typeof value.detail === 'string' ? value.detail : 'Falha na operação');
+  return value;
+}
+function element(tag, text, parent) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  parent.append(node);
+  return node;
+}
+function field(form, label, name, value, type='text') {
+  const wrapper = element('label', label, form);
+  const input = element('input', '', wrapper);
+  input.type = type;
+  input.name = name;
+  if (type !== 'checkbox') input.value = value ?? '';
+  return input;
+}
+async function refresh() {
+  const [status, pending, library, tasks] = await Promise.all(
+    ['/api/status','/api/approvals','/api/animes','/api/tasks'].map(path => api(path))
+  );
+  const counts = status.files.map(row => row.status + ' ' + row.count).join(' · ');
+  byId('status').textContent = (status.dry_run ? 'Modo de simulação' : 'Gravação habilitada') + (counts ? ' · ' + counts : '');
+  byId('sync').hidden = !status.rag;
+  for (const id of ['approvals','library','tasks']) byId(id).replaceChildren();
+  for (const row of pending) {
+    const card = element('article', '', byId('approvals'));
+    element('p', row.path, card);
+    const evidence = JSON.parse(row.evidence);
+    element('small', evidence.some(row => row.confirmed) ? 'Amostra em português detectada' : 'Legenda inconclusiva ou ausente', card);
+    const form = element('form', '', card);
+    const values = JSON.parse(row.suggestion);
+    field(form,'Série','title',values.title).required = true;
+    field(form,'Temporada','season',values.season,'number').required = true;
+    field(form,'Episódio','episode',values.episode,'number');
+    const details = element('details','',form);
+    element('summary','Conteúdo especial e ordem de exibição',details);
+    const kindField = element('label','Tipo',details);
+    const kind = element('select','',kindField);
+    kind.name = 'kind';
+    for (const [id,text] of Object.entries({episode:'Episódio',movie:'Filme',ova:'OVA',oad:'OAD',special:'Especial',recap:'Recapitulação',short:'Curta',extra:'Extra'})) {
+      element('option',text,kind).value = id;
+    }
+    field(details,'Título original','original_title','');
+    field(details,'Títulos alternativos','alternate_titles','');
+    field(details,'Ano','year','','number');
+    field(details,'Lançamento','release_date','','date');
+    field(details,'Ordem de exibição','watch_order','');
+    field(details,'Relação com a temporada','chronology','');
+    field(details,'Fontes','metadata_sources','');
+    field(details,'Nota de associação Plex','plex_note','');
+    const canon = element('select','',element('label','Cânone',details));
+    canon.name = 'canon';
+    for (const [id,text] of Object.entries({unknown:'Desconhecido',canon:'Canônico','non-canon':'Não canônico'})) {
+      element('option',text,canon).value = id;
+    }
+    field(form,'Aceitar legenda inconclusiva','allow_unverified',false,'checkbox');
+    field(form,'Memorizar nome','remember',false,'checkbox');
+    element('button','Aprovar cópia',form).disabled = status.dry_run;
+    const ignore = element('button','Ignorar',form);
+    ignore.type = 'button';
+    ignore.onclick = () => act('/api/approvals/'+row.id+'/reject');
+    const ai = element('button','Sugerir com IA',form);
+    ai.type = 'button';
+    ai.onclick = async () => {
+      try {
+        const {suggestion} = await api('/api/approvals/'+row.id+'/suggest',{});
+        for (const key of ['title','season','episode']) form.elements[key].value = suggestion[key];
+        byId('notice').textContent = 'Confira a sugestão antes de aprovar.';
+      } catch(error) { byId('notice').textContent = error.message; }
+    };
+    form.onsubmit = event => {
+      event.preventDefault();
+      act('/api/approvals/'+row.id+'/approve',{
+        title:form.elements.title.value, season:Number(form.season.value), episode:form.episode.value ? Number(form.episode.value) : null,
+        kind:form.elements.kind.value, year:form.year.value ? Number(form.year.value) : null,
+        ...Object.fromEntries(['original_title','alternate_titles','release_date','watch_order','chronology',
+                               'metadata_sources','plex_note','canon'].map(key => [key,form.elements[key].value])),
+        allow_unverified:form.allow_unverified.checked, remember:form.remember.checked
+      });
+    };
+  }
+  if (!pending.length) element('p','Nenhum arquivo aguardando aprovação.',byId('approvals'));
+  for (const row of library) element('p',row.destination,byId('library'));
+  for (const task of tasks) element('p','#'+task.id+' · '+task.kind+' · '+task.status,byId('tasks'));
+}
+async function act(path, body={}) {
+  try { await api(path, body); await refresh(); byId('notice').textContent = 'Operação registrada.'; }
+  catch(error){byId('notice').textContent = error.message;}
+}
+document.querySelectorAll('[data-op]').forEach(button => button.onclick = () => act(button.dataset.op));
+byId('refresh').onclick = () => refresh().catch(error => byId('notice').textContent = error.message);
+byId('refresh').click();
+</script>
+</body>
+</html>
