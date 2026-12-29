@@ -1,5 +1,6 @@
 """Persistent scanner, review queue and library publisher."""
 from contextlib import contextmanager
+from copy import copy
 from datetime import date
 from dataclasses import dataclass
 import json
@@ -8,6 +9,7 @@ import os
 import sqlite3
 import stat
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 
 from . import archive, media, triage
@@ -17,6 +19,11 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
   dry INTEGER NOT NULL DEFAULT 0, started INTEGER, detail TEXT
+);
+CREATE TABLE IF NOT EXISTS simulation_results (
+  task INTEGER NOT NULL, source TEXT NOT NULL, path TEXT NOT NULL,
+  category TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL,
+  destination TEXT, bytes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(task, source, path)
 );
 CREATE TABLE IF NOT EXISTS files (
   id INTEGER PRIMARY KEY, source TEXT NOT NULL, path TEXT NOT NULL, fingerprint TEXT NOT NULL,
@@ -122,6 +129,8 @@ class Organizer:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
             db.execute("UPDATE rules SET created=updated WHERE created IS NULL")
             db.execute("UPDATE tasks SET status='queued' WHERE status='running'")
+            if self.dry:
+                db.execute("UPDATE tasks SET dry=1 WHERE kind='scan' AND status='queued'")
 
     @contextmanager
     def db(self):
@@ -138,6 +147,8 @@ class Organizer:
             return [dict(row) for row in db.execute(sql, args)]
 
     def enqueue(self, kind, dry=False):
+        if self.dry and kind == "scan":
+            dry = True
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             pending = db.execute("SELECT id FROM tasks WHERE kind=? AND dry=? AND status='queued'", (kind, dry)).fetchone()
@@ -155,7 +166,12 @@ class Organizer:
         status, detail = "done", None
         try:
             if task["kind"] == "scan":
-                self.scan(bool(task["dry"]))
+                if task["dry"] or self.dry:
+                    self.simulate(task["id"])
+                else:
+                    self.scan()
+            elif self.dry:
+                status, detail = "skipped", "test_mode"
             elif task["kind"] == "inventory":
                 self.inventory()
             else:
@@ -193,9 +209,89 @@ class Organizer:
                     elif reason == "anime_identity_unconfirmed":
                         self.inspect(str(root), root, relative, dry or self.dry, torrent=torrent)
                     elif category == "archive":
-                        self.scan_archive(root, relative, torrent=torrent)
+                        if dry or self.dry:
+                            self.record(root, relative, category, "archive_not_extracted_in_test", context)
+                        else:
+                            self.scan_archive(root, relative, torrent=torrent)
                     else:
                         self.record(root, relative, category, reason, context)
+
+    def simulate(self, task):
+        # The analysis may reuse rules, but temporary rows never become live approvals.
+        with TemporaryDirectory(dir=self.temporary, prefix="anime-test-") as temporary:
+            simulation = copy(self)
+            simulation.database = Path(temporary) / "analysis.sqlite3"
+            simulation.dry = True
+            with self.db() as original, simulation.db() as snapshot:
+                original.backup(snapshot)
+                snapshot.execute("DELETE FROM downloads")
+            simulation.scan(dry=True)
+            with simulation.db() as snapshot, self.db() as actual:
+                actual.execute("DELETE FROM simulation_results WHERE task=?", (task,))
+                actual.executemany("""INSERT INTO simulation_results
+                                   (task,source,path,category,status,reason,destination,bytes)
+                                   VALUES (?,?,?,?,?,?,?,?)""",
+                                   simulation.predictions(task, snapshot))
+                actual.execute("""DELETE FROM simulation_results WHERE task NOT IN
+                                  (SELECT id FROM tasks WHERE kind='scan' AND dry=1
+                                   AND (status='done' OR id=?) ORDER BY id DESC LIMIT 5)""", (task,))
+
+    def predictions(self, task, db):
+        claimed = set()
+        for row in db.execute("""SELECT d.source,d.path,d.category,d.reason,
+                               f.status,f.suggestion,f.evidence,f.context,f.bytes
+                               FROM downloads d LEFT JOIN files f
+                               ON d.source=f.source AND d.path=f.path ORDER BY d.source,d.path"""):
+            status, reason, destination = "excluded", row["reason"], None
+            if row["category"] == "archive":
+                status = "review"
+            elif row["reason"] in {"incomplete_or_unstable", "incomplete_download", "torrent_api_unavailable",
+                                     "torrent_not_confirmed", "torrent_incomplete"}:
+                status = "blocked"
+            elif row["status"] in {"organized", "duplicate"}:
+                status, reason = "unchanged", row["status"]
+            elif row["status"] == "pending":
+                decision = json.loads(row["suggestion"])
+                evidence = json.loads(row["evidence"])
+                status, reason = "review", "approval_required"
+                if any(item["type"] == "unreadable" for item in evidence):
+                    status, reason = "blocked", "unreadable_media"
+                elif decision.get("title"):
+                    try:
+                        if decision.get("season") is None and decision.get("numbering") == "absolute":
+                            candidates = json.loads(row["context"]).get("candidates", [])
+                            if len(candidates) == 1 and candidates[0]["season"] is not None:
+                                decision = {**decision, "season": candidates[0]["season"], "library_match": candidates[0]["id"]}
+                        placement = self.placement(db, Path(row["path"]), decision)
+                        destination = str(placement.destination)
+                        try:
+                            with media.regular(self.library, placement.destination):
+                                status, reason = "review", "destination_exists"
+                        except FileNotFoundError:
+                            if row["category"] in triage.ANIME and self.automatic and any(item["confirmed"] for item in evidence):
+                                status, reason = "planned_copy", "confirmed_active_rule"
+                    except (OSError, ValueError, KeyError, TypeError):
+                        reason = "destination_unconfirmed"
+            if status == "planned_copy":
+                if destination in claimed:
+                    status, reason = "review", "planned_destination_collision"
+                else:
+                    claimed.add(destination)
+            yield task, row["source"], row["path"], row["category"], status, reason, destination, row["bytes"] or 0
+
+    def simulation_report(self, offset=0):
+        with self.db() as db:
+            tasks = db.execute("""SELECT id,status,detail FROM tasks WHERE kind='scan' AND dry=1
+                                ORDER BY id DESC LIMIT 1""").fetchone()
+            if not tasks:
+                return {"task": None, "summary": [], "items": []}
+            summary = db.execute("""SELECT status,count(*) AS count,sum(bytes) AS bytes FROM simulation_results
+                                  WHERE task=? GROUP BY status""", (tasks["id"],))
+            items = db.execute("""SELECT source,path,category,status,reason,destination,bytes FROM simulation_results
+                                WHERE task=? ORDER BY CASE status WHEN 'planned_copy' THEN 0 WHEN 'review' THEN 1
+                                WHEN 'blocked' THEN 2 ELSE 3 END, source, path LIMIT 100 OFFSET ?""",
+                               (tasks["id"], offset))
+            return {"task": dict(tasks), "summary": [dict(row) for row in summary], "items": [dict(row) for row in items]}
 
     def inventory(self):
         observed = set()
@@ -282,6 +378,7 @@ class Organizer:
                     return
                 files = self.rows("SELECT * FROM files WHERE source=? AND path=?", (source, display))
                 if files and json.loads(files[0]["fingerprint"]) == mark and files[0]["status"] in {"organized", "duplicate", "ignored"}:
+                    self.record(source, display, files[0]["classification"], files[0]["status"], context)
                     return
                 with media.directory(root, path.parts[:-1]) as fd:
                     neighbors = sorted(os.listdir(fd))
@@ -550,7 +647,7 @@ class Organizer:
                       updated=unixepoch(), active=1""", (pattern, json.dumps(decision), identity, priority))
 
     def export(self):
-        if not self.knowledge:
+        if self.dry or not self.knowledge:
             raise ValueError("Knowledge export is disabled")
         rows = self.rows("SELECT destination,status,updated FROM files WHERE destination IS NOT NULL AND status IN ('organized','duplicate') ORDER BY destination")
         content = "# Biblioteca de animes\n\n" + "".join(

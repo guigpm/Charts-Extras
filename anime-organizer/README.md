@@ -64,3 +64,11 @@ espaço, arquivos e bytes. Um processo separado extrai exclusivamente
 candidatos de mídia e legendas em diretório temporário. A profundidade de
 arquivos aninhados é zero. RAR, 7Z, multipartes e arquivos que exigem senha
 ficam para revisão. A aprovação reabre o arquivo e verifica sua identidade.
+
+## TESTE na primeira instalação
+
+A aplicação inicia uma simulação quando `DRY_RUN=true`. O painel
+**Resultado esperado** mostra destinos propostos, cópias previstas e
+revisões. A análise usa uma base SQLite temporária e guarda apenas o
+relatório e o estado da tarefa na base persistente. Cópias, extração de
+arquivos compactados, mudanças de regras e exportação RAG ficam bloqueadas.

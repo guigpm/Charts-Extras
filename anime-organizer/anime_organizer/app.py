@@ -105,7 +105,7 @@ def create_app(organizer=None, credentials=None, start_worker=True):
                 if interval and now >= next_scan:
                     state.enqueue("scan")
                     next_scan = now + interval
-                if state.knowledge and export_interval and now >= next_export:
+                if state.knowledge and not state.dry and export_interval and now >= next_export:
                     state.enqueue("export")
                     next_export = now + export_interval
                 state.step()
@@ -113,6 +113,8 @@ def create_app(organizer=None, credentials=None, start_worker=True):
 
         runner = Thread(target=worker, daemon=True)
         if start_worker:
+            if state.dry:
+                state.enqueue("scan", dry=True)
             runner.start()
         try:
             yield
@@ -131,6 +133,11 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         if request.method == "POST" and request.headers.get("content-type", "").split(";")[0] != "application/json":
             raise HTTPException(415, "Send application/json")
         return request.app.state.organizer
+
+    def operational(state: Organizer = Depends(auth)):
+        if state.dry:
+            raise HTTPException(409, "TESTE ativo. O modo operacional está bloqueado.")
+        return state
 
     @app.get("/health")
     def health():
@@ -152,8 +159,12 @@ def create_app(organizer=None, credentials=None, start_worker=True):
 
     @app.get("/api/status")
     def status(state: Organizer = Depends(auth)):
-        return {"dry_run": state.dry, "automatic": state.automatic, "rag": bool(state.knowledge),
+        return {"dry_run": state.dry, "automatic": state.automatic, "rag": bool(state.knowledge) and not state.dry,
                 "files": state.rows("SELECT status, COUNT(*) AS count, SUM(bytes) AS bytes FROM files GROUP BY status")}
+
+    @app.get("/api/simulation")
+    def simulation(offset: int = 0, state: Organizer = Depends(auth)):
+        return state.simulation_report(max(0, offset))
 
     @app.get("/api/animes")
     def library(state: Organizer = Depends(auth)):
@@ -179,10 +190,10 @@ def create_app(organizer=None, credentials=None, start_worker=True):
 
     @app.post("/api/tasks/inventory", status_code=202)
     def refresh_inventory(state: Organizer = Depends(auth)):
-        return {"id": state.enqueue("inventory")}
+        return {"id": state.enqueue("scan", dry=True) if state.dry else state.enqueue("inventory")}
 
     @app.post("/api/approvals/{identity}/reprocess", status_code=202)
-    def reprocess(identity: int, state: Organizer = Depends(auth)):
+    def reprocess(identity: int, state: Organizer = Depends(operational)):
         with state.db() as db:
             result = db.execute("UPDATE files SET status='blocked' WHERE id=? AND status IN ('ignored','blocked','pending')", (identity,))
             if not result.rowcount:
@@ -199,7 +210,7 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         return state.rows("SELECT * FROM rules ORDER BY pattern LIMIT 500")
 
     @app.post("/api/rules")
-    def change_rule(update: RuleUpdate, state: Organizer = Depends(auth)):
+    def change_rule(update: RuleUpdate, state: Organizer = Depends(operational)):
         pattern = update.pattern.strip().casefold()
         if not pattern:
             raise HTTPException(400, "Enter a rule condition")
@@ -248,7 +259,7 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         return {"id": state.enqueue("scan", dry=True)}
 
     @app.post("/api/rag/sync", status_code=202)
-    def sync(state: Organizer = Depends(auth)):
+    def sync(state: Organizer = Depends(operational)):
         if not state.knowledge:
             raise HTTPException(409, "Knowledge export is disabled")
         return {"id": state.enqueue("export")}
@@ -263,7 +274,7 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             raise HTTPException(409, "The destination cannot be accessed safely") from error
 
     @app.post("/api/approvals/{identity}/approve")
-    def approve(identity: int, decision: Decision, state: Organizer = Depends(auth)):
+    def approve(identity: int, decision: Decision, state: Organizer = Depends(operational)):
         try:
             return {"status": state.approve(identity, decision.model_dump())}
         except ValueError as error:
@@ -274,7 +285,7 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             raise HTTPException(409, "Filesystem operation failed. Check space, permissions and destination.") from error
 
     @app.post("/api/approvals/{identity}/suggest")
-    def suggest(identity: int, state: Organizer = Depends(auth)):
+    def suggest(identity: int, state: Organizer = Depends(operational)):
         endpoint = os.getenv("AI_BASE_URL", "").rstrip("/")
         model = os.getenv("AI_MODEL", "")
         if not endpoint or not model:
@@ -300,7 +311,7 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             raise HTTPException(503, "AI unavailable or suggestion inconclusive") from error
 
     @app.post("/api/approvals/{identity}/reject")
-    def reject(identity: int, classification: Classification, state: Organizer = Depends(auth)):
+    def reject(identity: int, classification: Classification, state: Organizer = Depends(operational)):
         with state.db() as db:
             row = db.execute("SELECT source,path FROM files WHERE id=? AND status='pending'", (identity,)).fetchone()
             if not row:

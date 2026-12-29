@@ -63,6 +63,40 @@ class OrganizerTest(unittest.TestCase):
             restarted.approve(1, self.decision)
         self.assertEqual(list(self.library.iterdir()), [])
 
+    def test_test_mode_reports_destination_without_copy_extract_or_export(self):
+        app = self.organizer(dry=True, auto=True)
+        with app.db() as db:
+            app.save_rule(db, "anime", {"title": "Anime"}, None, 10)
+        (self.source / "archive.zip").write_bytes(b"not opened during TESTE")
+        app.enqueue("scan")
+        app.step()
+        report = app.simulation_report()
+        self.assertEqual(report["task"]["status"], "done")
+        video = next(item for item in report["items"] if item["path"] == self.original.name)
+        self.assertEqual(video["destination"], "Anime/Season 01/Anime - S01E01.mkv")
+        self.assertEqual(video["status"], "planned_copy")
+        package = next(item for item in report["items"] if item["path"] == "archive.zip")
+        self.assertEqual(package["reason"], "archive_not_extracted_in_test")
+        self.assertEqual(app.rows("SELECT * FROM files"), [])
+        self.assertEqual(list(self.library.iterdir()), [])
+        app.enqueue("export")
+        app.step()
+        self.assertEqual(app.rows("SELECT status FROM tasks WHERE kind='export'"), [{"status": "skipped"}])
+        self.assertEqual(list(self.knowledge.iterdir()), [])
+
+    def test_http_test_mode_blocks_operational_controls(self):
+        app = self.organizer(dry=True)
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(app, credentials, False)) as client:
+            self.assertEqual(client.post("/api/tasks/scan", auth=credentials, json={}).status_code, 202)
+            for route, payload in (("/api/rag/sync", {}), ("/api/rules", {"pattern":"anime","action":"delete"}),
+                                   ("/api/approvals/1/approve", self.decision)):
+                self.assertEqual(client.post(route, auth=credentials, json=payload).status_code, 409)
+            app.step()
+            report = client.get("/api/simulation", auth=credentials).json()
+            self.assertEqual(report["items"][0]["status"], "review")
+            self.assertEqual(report["items"][0]["destination"], "Anime/Season 01/Anime - S01E01.mkv")
+
     def test_refuses_destination_symlink_and_conflicting_file(self):
         app = self.organizer(dry=False)
         app.scan()

@@ -23,17 +23,23 @@ small,p{overflow-wrap:anywhere}
 <header>
 <h1>Mattioli Anime Organizer</h1>
 <p id="status" role="status"></p>
-<button data-op="/api/tasks/scan">Varrer origens</button>
-<button data-op="/api/tasks/dry-run">Simular</button>
+<button data-op="/api/tasks/scan" data-operational>Varrer origens</button>
+<button data-op="/api/tasks/dry-run">Executar teste</button>
 <button data-op="/api/rag/sync" id="sync">Exportar Markdown</button>
-<button data-op="/api/tasks/inventory">Inventariar biblioteca</button>
+<button data-op="/api/tasks/inventory" data-operational>Inventariar biblioteca</button>
 <button id="refresh">Atualizar</button>
 </header>
 <p id="notice" role="alert"></p>
-<section><h2>Central de Resolução</h2><div id="approvals"></div></section>
+<section id="simulation"><h2>Resultado esperado</h2>
+<p id="simulation-status" role="status"></p>
+<p>Os caminhos abaixo são previsões. Revise os itens e as colisões antes de desativar o TESTE.</p>
+<div id="simulation-items"></div>
+<button id="simulation-more" hidden>Ver mais resultados</button>
+</section>
+<section data-test-hidden><h2>Central de Resolução</h2><div id="approvals"></div></section>
 <section><h2>Triagem dos downloads</h2><div id="downloads"></div></section>
 <section><h2>Inventário da biblioteca</h2><div id="inventory"></div></section>
-<section><h2>Regras aprendidas</h2><div id="rules"></div></section>
+<section data-test-hidden><h2>Regras aprendidas</h2><div id="rules"></div></section>
 <section><h2>Biblioteca</h2><div id="library"></div></section>
 <section><h2>Tarefas</h2><div id="tasks"></div></section>
 <script>
@@ -65,10 +71,11 @@ async function refresh() {
     ['/api/status','/api/approvals','/api/animes','/api/tasks','/api/downloads','/api/inventory','/api/rules'].map(path => api(path))
   );
   const counts = status.files.map(row => row.status + ' ' + row.count).join(' · ');
-  byId('status').textContent = (status.dry_run ? 'Modo de simulação' : 'Gravação habilitada') + (counts ? ' · ' + counts : '');
+  document.querySelectorAll('[data-operational],[data-test-hidden]').forEach(node => node.hidden = status.dry_run);
+  byId('status').textContent = (status.dry_run ? 'TESTE ativo · sem cópias'  : 'Gravação habilitada') + (counts ? ' · ' + counts : '');
   byId('sync').hidden = !status.rag;
   for (const id of ['approvals','library','tasks','downloads','inventory','rules']) byId(id).replaceChildren();
-  for (const row of pending) {
+  for (const row of (status.dry_run ? [] : pending)) {
     const card = element('article', '', byId('approvals'));
     element('p', row.path, card);
     element('small', row.source + ' · ' + row.classification, card);
@@ -198,12 +205,52 @@ async function refresh() {
   for (const row of library) element('p',row.destination,byId('library'));
   for (const task of tasks) element('p','#'+task.id+' · '+task.kind+' · '+task.status,byId('tasks'));
 }
+let simulationOffset = 0;
+let simulationTask = null;
+let simulationTimer;
+const resultStatus = {planned_copy:'Cópia prevista', review:'Revisar', blocked:'Bloqueado',
+                      excluded:'Sem cópia', unchanged:'Sem alteração'};
+const resultReason = {approval_required:'Requer aprovação', confirmed_active_rule:'Regra ativa e legenda confirmada',
+                      destination_exists:'Destino já existe', planned_destination_collision:'Outro arquivo prevê o mesmo destino', destination_unconfirmed:'Destino ainda não confirmado',
+                      archive_not_extracted_in_test:'Compactado registrado sem extração',
+                      unreadable_media:'Vídeo ilegível ou incompleto', incomplete_or_unstable:'Arquivo instável ou incompleto',
+                      torrent_api_unavailable:'qBittorrent indisponível', torrent_not_confirmed:'Torrent não confirmado',
+                      torrent_incomplete:'Torrent incompleto', configured_exclusion:'Título excluído'};
+async function loadSimulation(append=false) {
+  clearTimeout(simulationTimer);
+  let report = await api('/api/simulation?offset=' + (append ? simulationOffset : 0));
+  if (append && simulationTask !== report.task?.id) {
+    append = false;
+    report = await api('/api/simulation');
+  }
+  const list = byId('simulation-items');
+  if (!append) { list.replaceChildren(); simulationOffset = 0; }
+  const task = report.task;
+  simulationTask = task?.id;
+  const summary = report.summary.map(row => (resultStatus[row.status] || row.status) + ' ' + row.count).join(' · ');
+  const messages = {queued:'Teste na fila', running:'Analisando os arquivos', failed:'Teste interrompido',
+                    done:summary || 'Teste concluído sem arquivos para exibir'};
+  byId('simulation-status').textContent = task ? messages[task.status] : 'Execute um teste para gerar a prévia.';
+  for (const row of report.items) {
+    const card = element('article','',list);
+    element('strong',(resultStatus[row.status] || row.status) + ' · ' + row.path,card);
+    if (row.destination) element('p','Destino previsto: /library/' + row.destination,card);
+    element('small',resultReason[row.reason] || row.reason,card);
+  }
+  simulationOffset += report.items.length;
+  const total = report.summary.reduce((sum,row) => sum + row.count,0);
+  byId('simulation-more').hidden = simulationOffset >= total;
+  if (task && ['queued','running'].includes(task.status)) {
+    simulationTimer = setTimeout(() => loadSimulation().catch(() => {}), 2000);
+  }
+}
+byId('simulation-more').onclick = () => loadSimulation(true).catch(error => byId('notice').textContent = error.message);
 async function act(path, body={}) {
-  try { await api(path, body); await refresh(); byId('notice').textContent = 'Operação registrada.'; }
+  try { await api(path, body); await refresh(); await loadSimulation(); byId('notice').textContent = 'Operação registrada.'; }
   catch(error){byId('notice').textContent = error.message;}
 }
 document.querySelectorAll('[data-op]').forEach(button => button.onclick = () => act(button.dataset.op));
-byId('refresh').onclick = () => refresh().catch(error => byId('notice').textContent = error.message);
+byId('refresh').onclick = () => Promise.all([refresh(),loadSimulation()]).catch(error => byId('notice').textContent = error.message);
 byId('refresh').click();
 </script>
 </body>
