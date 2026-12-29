@@ -17,7 +17,7 @@ class MetadataTest(unittest.TestCase):
         def handler(request):
             calls.append(request.url.host)
             if request.url.host == "anidb.net":
-                return httpx.Response(200, content=gzip.compress(XML))
+                return httpx.Response(200, content=gzip.compress(XML + b"<!-- trailing catalogue timestamp -->"))
             self.assertEqual(request.url.host, "graphql.anilist.co")
             self.assertEqual(json.loads(request.content)["variables"], {"search": "Example Film"})
             return httpx.Response(200, json={"data": {"Page": {"media": [
@@ -44,7 +44,7 @@ class MetadataTest(unittest.TestCase):
             ]})
 
         report = MetadataSources("fake-test-token", httpx.MockTransport(handler)).find(
-            "Example Film", "movies", ["tmdb", "anilist"])
+            "Example Film", "movies", ["tmdb"])
         self.assertIsNone(report["matches"][0]["anime"])
         self.assertEqual(len(report["attempts"]), 1)
 

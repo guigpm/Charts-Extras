@@ -30,9 +30,12 @@ def title_dump(content):
     if content.startswith(b"\x1f\x8b"):
         with gzip.GzipFile(fileobj=BytesIO(content)) as unpacked:
             content = unpacked.read(DUMP_LIMIT + 1)
-    if len(content) > DUMP_LIMIT or b"<!" in content:
-        raise ValueError("Invalid AniDB catalogue")
-    entries = ET.fromstring(content)
+    if len(content) > DUMP_LIMIT:
+        raise ValueError("Invalid AniDB catalogue size")
+    xml = content.decode("utf-8")
+    if "<!DOCTYPE" in xml or "<!ENTITY" in xml:
+        raise ValueError("Invalid AniDB catalogue declaration")
+    entries = ET.fromstring(xml)
     if entries.tag != "animetitles":
         raise ValueError("Unexpected AniDB catalogue")
     index = defaultdict(dict)
@@ -145,6 +148,6 @@ class MetadataSources:
                     continue
                 attempts.append({"provider": provider, "status": "matched" if candidates else "no_exact_title"})
                 matches.extend({**candidate, "provider": provider} for candidate in candidates[:5])
-                if len(candidates) == 1 and candidates[0]["format"]:
+                if len(candidates) == 1 and candidates[0]["format"] and candidates[0]["anime"] is not None:
                     break
         return {"matches": matches, "attempts": attempts}
