@@ -82,13 +82,15 @@ async function refresh() {
     for (const [id,text] of Object.entries({episode:'Episódio',movie:'Filme',ova:'OVA',oad:'OAD',special:'Especial',recap:'Recapitulação',short:'Curta',extra:'Extra'})) {
       element('option',text,kind).value = id;
     }
-    field(details,'Título original','original_title','');
+    kind.value = values.kind || 'episode';
+    field(details,'Título original','original_title',values.original_title);
     field(details,'Títulos alternativos','alternate_titles','');
-    field(details,'Ano','year','','number');
+    field(details,'Ano','year',values.year,'number');
     field(details,'Lançamento','release_date','','date');
     field(details,'Ordem de exibição','watch_order','');
     field(details,'Relação com a temporada','chronology','');
-    field(details,'Fontes','metadata_sources','');
+    field(details,'Fontes','metadata_sources',values.metadata_sources);
+    field(details,'Confiança de 0 a 1','confidence',values.confidence,'number').step = '0.01';
     field(details,'Nota de associação Plex','plex_note','');
     const canon = element('select','',element('label','Cânone',details));
     canon.name = 'canon';
@@ -114,7 +116,7 @@ async function refresh() {
       event.preventDefault();
       act('/api/approvals/'+row.id+'/approve',{
         title:form.elements.title.value, season:Number(form.season.value), episode:form.episode.value ? Number(form.episode.value) : null,
-        kind:form.elements.kind.value, year:form.year.value ? Number(form.year.value) : null,
+        kind:form.elements.kind.value, confidence:form.confidence.value ? Number(form.confidence.value) : null, year:form.year.value ? Number(form.year.value) : null,
         ...Object.fromEntries(['original_title','alternate_titles','release_date','watch_order','chronology',
                                'metadata_sources','plex_note','canon'].map(key => [key,form.elements[key].value])),
         allow_unverified:form.allow_unverified.checked, remember:form.remember.checked

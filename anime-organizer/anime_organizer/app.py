@@ -59,6 +59,11 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             specials_dir=os.getenv("SPECIALS_DIR", "S0"),
             movies_in_specials=os.getenv("MOVIES_IN_SPECIALS", "true") == "true",
             movie_year_number=os.getenv("MOVIE_YEAR_NUMBER", "true") == "true",
+            preserve_existing=os.getenv("PRESERVE_EXISTING", "true") == "true",
+            movie_collision=os.getenv("MOVIE_COLLISION", "ask"),
+            ocr_frames=int(os.getenv("OCR_FRAMES", "0")),
+            ocr_minimum=int(os.getenv("OCR_MINIMUM", "24")),
+            ocr_confidence=int(os.getenv("OCR_CONFIDENCE", "65")),
         )
         app.state.organizer = state
         interval = int(os.getenv("SCAN_INTERVAL", "0"))

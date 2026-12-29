@@ -102,13 +102,17 @@ def copy(root, parts, source, expected, verify=True, replace=False):
     publish(root, parts, write, replace)
 
 
+SPECIAL = re.compile(r"(?:^|[ ._\-])(ova|oad|special|movie|film|recap|short)(?:[ ._\-]|$)", re.I)
 EPISODE = re.compile(r"^(.+?)[ ._\-]+S(\d{1,2})E(\d{1,3})(?![\dEe]|\.\d|[-–]\d)", re.I)
 
 
 def identify(stem):
     match = EPISODE.search(re.sub(r"^\[[^\]]+\]\s*", "", stem))
     if not match or not int(match[3]):
-        return {}
+        special = SPECIAL.search(stem)
+        return {"kind": {"film": "movie"}.get(special[1].lower(), special[1].lower())} if special else {}
+    if int(match[2]) == 0 or SPECIAL.search(stem[match.end():]):
+        return {"title": match[1].strip(), "season": 0, "episode": int(match[3]), "kind": "special"}
     return {"title": match[1].replace(".", " ").replace("_", " ").strip(),
             "season": int(match[2]), "episode": int(match[3])}
 
@@ -128,9 +132,38 @@ def command(binary, arguments, media, timeout=30):
                           pass_fds=(fd,), capture_output=True, timeout=timeout, check=True)
 
 
-def inspect(media, sidecars):
+def burned_subtitles(media, duration, frames, minimum, confidence):
+    """Require distinct, distributed dialogue detections from the lower frame."""
+    if duration < 60:
+        return {"type": "burned", "confirmed": False, "samples": 0}
+    matches = set()
+    positions = set()
+    for index in range(frames):
+        position = duration * (0.15 + 0.7 * index / max(1, frames - 1))
+        try:
+            frame = command("ffmpeg", ["-v", "error", "-ss", str(position), "-i", "@MEDIA@",
+                                       "-frames:v", "1", "-vf", "crop=iw:ih*0.35:0:ih*0.65,scale=960:-1",
+                                       "-f", "image2pipe", "-vcodec", "png", "pipe:1"], media, timeout=8)
+            result = subprocess.run(["tesseract", "stdin", "stdout", "-l", "por", "--psm", "6", "tsv"],
+                                    input=frame.stdout, capture_output=True, check=True, timeout=8)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        words = []
+        for line in result.stdout.decode(errors="replace").splitlines()[1:]:
+            columns = line.split("\t", 11)
+            if len(columns) == 12 and float(columns[10]) >= confidence and columns[11].strip():
+                words.append(columns[11])
+        phrase = " ".join(words)
+        if len(phrase) >= minimum and portuguese(phrase):
+            matches.add(phrase.casefold())
+            positions.add(int(index * 3 / frames))
+    return {"type": "burned", "confirmed": len(matches) >= 2 and len(positions) >= 2, "samples": len(matches)}
+
+
+def inspect(media, sidecars, *, ocr_frames=0, ocr_minimum=24, ocr_confidence=65):
     probe = command("ffprobe", ["-v", "error", "-show_streams", "-show_format", "-of", "json", "@MEDIA@"], media)
-    streams = json.loads(probe.stdout).get("streams", [])
+    metadata = json.loads(probe.stdout)
+    streams = metadata.get("streams", [])
     if not any(s.get("codec_type") == "video" for s in streams):
         raise ValueError("No valid video stream")
     evidence = []
@@ -156,4 +189,8 @@ def inspect(media, sidecars):
             confirmed = portuguese(data.decode("utf-8-sig", errors="replace")) and "forced" not in name.casefold()
             evidence.append({"type": "external", "name": name, "confirmed": confirmed,
                              "fingerprint": fingerprint(handle)})
+    if ocr_frames and not any(item["confirmed"] for item in evidence):
+        raw_duration = metadata.get("format", {}).get("duration")
+        duration = float(raw_duration) if raw_duration and raw_duration != "N/A" else 0
+        evidence.append(burned_subtitles(media, duration, ocr_frames, ocr_minimum, ocr_confidence))
     return evidence

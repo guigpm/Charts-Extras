@@ -93,8 +93,22 @@ class OrganizerTest(unittest.TestCase):
         self.assertIn("Inconclusiva", catalog)
         self.assertIn("Primeiro filme", catalog)
 
+    def test_remembered_movie_slot_and_existing_capitalization(self):
+        (self.library / "ANIME").mkdir()
+        app = Organizer(self.data, [self.source], self.library, self.knowledge, dry=False,
+                        stability=0, min_bytes=1, movie_collision="remembered")
+        app.scan()
+        movie = dict(self.decision, kind="movie", episode=2016, year=2015, original_title="Teste")
+        app.approve(1, movie)
+        self.assertTrue((self.library / "ANIME/S0/ANIME - S00E2016 - Teste.mkv").is_file())
+        rules = json.loads(app.rows("SELECT decision FROM rules")[0]["decision"])
+        self.assertEqual(rules["episode"], 2016)
+        self.assertEqual(rules["year"], 2015)
+        self.assertFalse(rules["allow_unverified"])
+
     def test_media_parse_does_not_guess_ambiguous_numbering(self):
-        for filename in ("Film", "Anime S01E12-13", "Anime S01E12.5", "Anime 04"):
+        self.assertEqual(media.identify("Anime - Film"), {"kind": "movie"})
+        for filename in ("Anime S01E12-13", "Anime S01E12.5", "Anime 04"):
             self.assertEqual(media.identify(filename), {})
         self.assertEqual(media.identify("[Group] Anime - S02E03 [1080p]")["episode"], 3)
 
@@ -128,3 +142,22 @@ class MediaTest(unittest.TestCase):
                             str(root / "test.mkv")], check=True)
             with media.regular(root, Path("test.mkv")) as handle:
                 self.assertTrue(media.inspect(handle, [])[0]["confirmed"])
+
+    @unittest.skipUnless(shutil.which("tesseract"), "Requires Tesseract from the application image")
+    def test_detects_distributed_burned_portuguese_dialogue(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            font = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+            first = root / "first.txt"
+            first.write_text("Olá você não está sozinho. Eu também\nestou aqui agora e nós vamos conversar.")
+            second = root / "second.txt"
+            second.write_text("Eu ainda estou com você e nós não vamos\ndeixar ninguém sozinho agora. Obrigado.")
+            filters = ",".join(
+                f"drawtext=fontfile={font}:textfile={text}:fontcolor=white:fontsize=22:x=12:y=262:enable='{when}'"
+                for text, when in ((first, "lt(t,40)"), (second, "gte(t,40)"))
+            )
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=640x360:r=1:d=80",
+                            "-vf", filters, str(root / "burned.mkv")], check=True)
+            with media.regular(root, Path("burned.mkv")) as handle:
+                findings = media.inspect(handle, [], ocr_frames=4)
+            self.assertTrue(findings[-1]["confirmed"], findings)

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import os
 import sqlite3
+import stat
 import subprocess
 import time
 
@@ -38,7 +39,8 @@ class Organizer:
     def __init__(self, data, sources, library, knowledge=None, *, stability=120, min_bytes=1048576,
                  video_extensions=".mkv,.mp4", subtitle_extensions=".srt,.ass,.ssa,.vtt",
                  dry=True, automatic=False, checksum=True,
-                 specials_dir="S0", movies_in_specials=True, movie_year_number=True):
+                 specials_dir="S0", movies_in_specials=True, movie_year_number=True,
+                 preserve_existing=True, movie_collision="ask", ocr_frames=0, ocr_minimum=24, ocr_confidence=65):
         self.database = Path(data) / "organizer.sqlite3"
         self.sources = [Path(path) for path in sources]
         self.library = Path(library)
@@ -61,6 +63,13 @@ class Organizer:
         self.specials_dir = media.safe_component(specials_dir)
         self.movies_in_specials = movies_in_specials
         self.movie_year_number = movie_year_number
+        self.preserve_existing = preserve_existing
+        if movie_collision not in {"ask", "remembered"}:
+            raise ValueError("Invalid movie collision policy")
+        self.movie_collision = movie_collision
+        if not 0 <= ocr_frames <= 12 or not 1 <= ocr_minimum <= 512 or not 0 <= ocr_confidence <= 100:
+            raise ValueError("Invalid OCR limits")
+        self.ocr = dict(ocr_frames=ocr_frames, ocr_minimum=ocr_minimum, ocr_confidence=ocr_confidence)
         with self.db() as db:
             db.executescript(SCHEMA)
             db.execute("UPDATE tasks SET status='queued' WHERE status='running'")
@@ -127,7 +136,7 @@ class Organizer:
                             if entry.suffix.lower() in self.subtitles and
                             (entry.stem == path.stem or entry.stem.startswith(path.stem + ".")) and not entry.is_symlink()]
                 try:
-                    evidence = media.inspect(handle, sidecars)
+                    evidence = media.inspect(handle, sidecars, **self.ocr)
                 except (subprocess.SubprocessError, ValueError, OSError):
                     evidence = [{"type": "unreadable", "confirmed": False}]
                 if media.fingerprint(handle) != mark:
@@ -135,7 +144,12 @@ class Organizer:
         except (ValueError, OSError):
             return
         decision = media.identify(path.stem)
-        if decision:
+        rules = []
+        if self.movie_collision == "remembered":
+            rules = self.rows("SELECT decision FROM rules WHERE pattern=?", (self.movie_rule(path),))
+        if rules:
+            decision = json.loads(rules[0]["decision"])
+        elif decision.get("title") and not decision.get("kind"):
             rules = self.rows("SELECT decision FROM rules WHERE pattern=?", (decision["title"].casefold(),))
             if rules:
                 decision.update(json.loads(rules[0]["decision"]))
@@ -145,13 +159,31 @@ class Organizer:
                 VALUES (?,?,?,'pending',?,?,?) ON CONFLICT(source,path) DO UPDATE SET
                 fingerprint=excluded.fingerprint,status='pending',suggestion=excluded.suggestion,
                 evidence=excluded.evidence,bytes=excluded.bytes,updated=unixepoch()
+                WHERE files.fingerprint != excluded.fingerprint OR files.status='pending'
                 RETURNING id
             """, (source, str(path), json.dumps(mark), json.dumps(decision), json.dumps(evidence), mark[2])).fetchone()
-        if decision and self.automatic and rules and not dry and any(item["confirmed"] for item in evidence):
+        if row and decision and self.automatic and rules and not dry and any(item["confirmed"] for item in evidence):
             try:
                 self.approve(row["id"], decision)
             except (OSError, ValueError):
                 pass
+
+    @staticmethod
+    def movie_rule(path):
+        return "movie:" + str(path).casefold()
+
+    def directory_name(self, root, parents, preferred):
+        if not self.preserve_existing:
+            return preferred
+        try:
+            with media.directory(root, parents) as fd:
+                matches = [name for name in os.listdir(fd) if name.casefold() == preferred.casefold()
+                           and stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)]
+        except FileNotFoundError:
+            return preferred
+        if len(matches) > 1:
+            raise ValueError("More than one library directory matches this name")
+        return matches[0] if matches else preferred
 
     def approve(self, identity, decision):
         if self.dry:
@@ -165,6 +197,7 @@ class Organizer:
             kind = decision.get("kind", "episode")
             special = kind != "episode"
             forced_zero = special and (kind != "movie" or self.movies_in_specials)
+            title = self.directory_name(self.library, (), title)
             season = 0 if forced_zero else decision["season"]
             episode = decision.get("episode")
             release = decision.get("release_date")
@@ -188,6 +221,7 @@ class Organizer:
             if root not in self.sources:
                 raise ValueError("The source mount is no longer configured")
             folder = self.specials_dir if season == 0 else f"Season {season:02d}"
+            folder = self.directory_name(self.library, (title,), folder)
             stem = f"{title} - S{season:02d}E{episode:02d}"
             if special and decision.get("original_title"):
                 label = media.safe_component(decision["original_title"].strip())
@@ -240,7 +274,12 @@ class Organizer:
                 metadata.update(title=title, kind=kind, season=season, episode=episode, year=year)
                 db.execute("INSERT OR REPLACE INTO specials(file,metadata) VALUES (?,?)", (identity, json.dumps(metadata)))
             parsed = media.identify(path.stem)
-            if decision.get("remember") and parsed:
+            if decision.get("remember") and kind == "movie" and self.movie_collision == "remembered":
+                remembered = dict(decision, title=title, episode=episode, allow_unverified=False, remember=False)
+                db.execute("INSERT OR REPLACE INTO rules(pattern,decision) VALUES (?,?)",
+                           (self.movie_rule(path), json.dumps(remembered)))
+                db.execute("INSERT INTO history(file,event) VALUES (?,?)", (identity, "learned_movie_slot"))
+            elif decision.get("remember") and not special and parsed.get("title"):
                 db.execute("INSERT OR REPLACE INTO rules(pattern,decision) VALUES (?,?)",
                            (parsed["title"].casefold(), json.dumps({"title": title})))
                 db.execute("INSERT INTO history(file,event) VALUES (?,?)", (identity, "learned_rule"))

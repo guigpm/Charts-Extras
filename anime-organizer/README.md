@@ -32,6 +32,15 @@ painel. A espera entre sincronizações é configurável.
 
 ## Limites desta versão
 
-OCR, provedores de metadados e integração direta com Plex/qBittorrent e
+Extração de PGS, provedores de metadados e integração direta com Plex/qBittorrent e
 notificações permanecem pendentes. A política de conflitos exige revisão e
 preserva a biblioteca. A ordem dos especiais é registrada pelo operador.
+
+Na versão 0.1.1, o modo `remembered` reutiliza decisões de desempate
+memorizadas para o mesmo nome e caminho relativo de filme. A política
+padrão continua pedindo confirmação. Casos especiais identificados pelo
+nome não seguem a automação de episódios regulares. A configuração
+`PRESERVE_EXISTING` mantém grafia de diretórios com correspondência
+exata sem distinção de caixa. Com `OCR_FRAMES` maior que zero, o Tesseract
+avalia amostras distribuídas da parte inferior do vídeo. A detecção exige
+trechos distintos em posições diferentes. O OCR vem desligado.
