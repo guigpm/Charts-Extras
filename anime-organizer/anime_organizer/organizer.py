@@ -1,6 +1,7 @@
 """Persistent scanner, review queue and library publisher."""
 from contextlib import contextmanager
 from datetime import date
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import os
@@ -9,7 +10,7 @@ import stat
 import subprocess
 import time
 
-from . import media
+from . import archive, media, triage
 
 
 SCHEMA = """
@@ -26,6 +27,17 @@ CREATE TABLE IF NOT EXISTS files (
 CREATE TABLE IF NOT EXISTS history (
   id INTEGER PRIMARY KEY, file INTEGER, event TEXT NOT NULL, created INTEGER NOT NULL DEFAULT (unixepoch())
 );
+
+CREATE TABLE IF NOT EXISTS downloads (
+  source TEXT NOT NULL, path TEXT NOT NULL, category TEXT NOT NULL, reason TEXT NOT NULL,
+  evidence TEXT NOT NULL, updated INTEGER NOT NULL DEFAULT (unixepoch()), PRIMARY KEY(source, path)
+);
+CREATE TABLE IF NOT EXISTS inventory (
+  id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL,
+  title_key TEXT NOT NULL, release_group TEXT NOT NULL, metadata TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS inventory_title ON inventory(title_key);
+CREATE INDEX IF NOT EXISTS inventory_group ON inventory(release_group);
 CREATE TABLE IF NOT EXISTS specials (
   file INTEGER PRIMARY KEY, metadata TEXT NOT NULL
 );
@@ -35,12 +47,25 @@ CREATE TABLE IF NOT EXISTS rules (
 """
 
 
+@dataclass
+class Placement:
+    destination: Path
+    season: int
+    episode: int
+    kind: str
+    year: int | None
+    example: Path | None
+
+
 class Organizer:
     def __init__(self, data, sources, library, knowledge=None, *, stability=120, min_bytes=1048576,
                  video_extensions=".mkv,.mp4", subtitle_extensions=".srt,.ass,.ssa,.vtt",
                  dry=True, automatic=False, checksum=True,
                  specials_dir="S0", movies_in_specials=True, movie_year_number=True,
-                 preserve_existing=True, movie_collision="ask", ocr_frames=0, ocr_minimum=24, ocr_confidence=65):
+                 preserve_existing=True, movie_collision="ask", ocr_frames=0, ocr_minimum=24, ocr_confidence=65,
+                 excluded="Meu Malvado Favorito,Despicable Me,Supernatural,The Big Bang Theory",
+                 similarity_weight=0.92, archive_formats="", archive_bytes=16 * 1024**3,
+                 archive_reserve=2 * 1024**3, archive_timeout=120, temporary="/tmp", torrents=None):
         self.database = Path(data) / "organizer.sqlite3"
         self.sources = [Path(path) for path in sources]
         self.library = Path(library)
@@ -70,8 +95,32 @@ class Organizer:
         if not 0 <= ocr_frames <= 12 or not 1 <= ocr_minimum <= 512 or not 0 <= ocr_confidence <= 100:
             raise ValueError("Invalid OCR limits")
         self.ocr = dict(ocr_frames=ocr_frames, ocr_minimum=ocr_minimum, ocr_confidence=ocr_confidence)
+        self.excluded = [triage.normalized(name) for name in excluded.split(",") if triage.normalized(name)]
+        self.similarity_weight = similarity_weight
+        self.archive_formats = tuple(item.strip().lower() for item in archive_formats.split(",") if item.strip())
+        if self.archive_formats and not set(self.archive_formats) <= set(archive.SUPPORTED):
+            raise ValueError("Archive extraction supports ZIP and TAR variants")
+        if not 0.5 <= similarity_weight <= 1 or archive_bytes < 1 or archive_reserve < 0 or not 1 <= archive_timeout <= 900:
+            raise ValueError("Invalid similarity or archive limits")
+        self.temporary = temporary
+        self.torrents = torrents
+        self.archive_config = dict(extensions=sorted(self.videos | self.subtitles), max_bytes=archive_bytes,
+                                   reserve=archive_reserve, timeout=archive_timeout)
         with self.db() as db:
             db.executescript(SCHEMA)
+            migrations = {
+                "files": {"classification": "TEXT NOT NULL DEFAULT 'unknown'", "context": "TEXT NOT NULL DEFAULT '{}'",
+                          "packed": "TEXT"},
+                "history": {"detail": "TEXT"},
+                "rules": {"active": "INTEGER NOT NULL DEFAULT 1", "origin": "INTEGER", "created": "INTEGER",
+                          "applied": "INTEGER NOT NULL DEFAULT 0", "priority": "INTEGER NOT NULL DEFAULT 0"},
+            }
+            for table, columns in migrations.items():
+                present = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                for name, definition in columns.items():
+                    if name not in present:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+            db.execute("UPDATE rules SET created=updated WHERE created IS NULL")
             db.execute("UPDATE tasks SET status='queued' WHERE status='running'")
 
     @contextmanager
@@ -107,6 +156,8 @@ class Organizer:
         try:
             if task["kind"] == "scan":
                 self.scan(bool(task["dry"]))
+            elif task["kind"] == "inventory":
+                self.inventory()
             else:
                 self.export()
         except (OSError, ValueError, sqlite3.Error) as error:
@@ -114,59 +165,212 @@ class Organizer:
         with self.db() as db:
             db.execute("UPDATE tasks SET status=?, detail=? WHERE id=?", (status, detail, task["id"]))
 
+    def record(self, root, path, category, reason, evidence=None):
+        with self.db() as db:
+            db.execute("""INSERT INTO downloads(source,path,category,reason,evidence)
+                          VALUES (?,?,?,?,?) ON CONFLICT(source,path) DO UPDATE SET
+                          category=excluded.category,reason=excluded.reason,evidence=excluded.evidence,
+                          updated=unixepoch()""",
+                       (str(root), str(path), category, reason, json.dumps(evidence or {})))
+
     def scan(self, dry=False):
+        self.inventory()
+        torrents = self.torrents.fetch() if self.torrents else None
         for root in self.sources:
             for folder, dirs, names in os.walk(root, followlinks=False):
                 dirs[:] = sorted(d for d in dirs if not d.startswith("."))
                 for name in sorted(names):
                     path = Path(folder, name)
-                    if path.suffix.lower() in self.videos and not name.startswith("."):
-                        self.inspect(str(root), root, path.relative_to(root), dry or self.dry)
+                    if name.startswith(".") or path.is_symlink():
+                        continue
+                    relative = path.relative_to(root)
+                    category, reason = triage.classify(relative, self.videos, self.subtitles, self.excluded)
+                    torrent, blocked = self.torrents.evidence(root, relative, torrents) if self.torrents else (None, None)
+                    context = {"parent": str(relative.parent), "torrent": torrent}
+                    if blocked and category in {"archive", "unknown"}:
+                        self.record(root, relative, category, blocked, context)
+                        self.block_pending(root, relative)
+                    elif reason == "anime_identity_unconfirmed":
+                        self.inspect(str(root), root, relative, dry or self.dry, torrent=torrent)
+                    elif category == "archive":
+                        self.scan_archive(root, relative, torrent=torrent)
+                    else:
+                        self.record(root, relative, category, reason, context)
 
-    def inspect(self, source, root, path, dry):
+    def inventory(self):
+        observed = set()
+        failures = []
+        for folder, dirs, names in os.walk(self.library, followlinks=False, onerror=failures.append):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for name in sorted(names):
+                path = Path(folder, name)
+                if path.suffix.lower() not in self.videos or name.startswith("."):
+                    continue
+                relative = path.relative_to(self.library)
+                try:
+                    with media.regular(self.library, relative) as handle:
+                        marker = json.dumps(media.fingerprint(handle))
+                except (ValueError, OSError):
+                    continue
+                _, group, parsed = triage.media_name(relative)
+                observed.add(str(relative))
+                with self.db() as db:
+                    db.execute("""INSERT INTO inventory(path, fingerprint, title_key, release_group, metadata)
+                                  VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET
+                                  fingerprint=excluded.fingerprint,title_key=excluded.title_key,
+                                  release_group=excluded.release_group,metadata=excluded.metadata
+                                  WHERE excluded.fingerprint != inventory.fingerprint""",
+                               (str(relative), marker, triage.normalized(parsed.get("title") or relative.stem),
+                                group, json.dumps(parsed)))
+        if not failures:
+            with self.db() as db:
+                db.executemany("DELETE FROM inventory WHERE path=?",
+                               [(row[0],) for row in db.execute("SELECT path FROM inventory") if row[0] not in observed])
+
+    def candidate_rows(self, path):
+        _, group, parsed = triage.media_name(path)
+        title = triage.normalized(parsed.get("title") or path.stem)
+        rows = self.rows("SELECT id,path FROM inventory WHERE title_key=? OR (release_group=? AND release_group!='') LIMIT 1000",
+                         (title, group))
+        if not rows:
+            token = max(title.split(), key=len, default="")
+            if token:
+                rows = self.rows("SELECT id,path FROM inventory WHERE instr(title_key,?)>0 LIMIT 1000", (token,))
+        return rows
+
+    def block_pending(self, root, path):
+        prefix = str(path) + " :: "
+        with self.db() as db:
+            db.execute("""UPDATE files SET status='blocked'
+                          WHERE source=? AND status='pending' AND (path=? OR substr(path,1,?)=?)""",
+                       (str(root), str(path), len(prefix), prefix))
+
+    def scan_archive(self, root, path, *, torrent=None):
+        reason = "archive_review_required"
+        packed = None
+        try:
+            with media.regular(root, path) as source:
+                marker = media.fingerprint(source)
+                if time.time_ns() - marker[3] < self.stability * 10**9:
+                    self.record(root, path, "archive", "incomplete_or_unstable")
+                    return
+                if self.archive_formats and path.name.lower().endswith(self.archive_formats):
+                    with archive.materialize(source, path, self.temporary, self.archive_config) as (work, members):
+                        packed = {"archive": str(path), "marker": marker, "source": str(root)}
+                        for member in members:
+                            category, detail = triage.classify(member, self.videos, self.subtitles, self.excluded)
+                            if detail == "anime_identity_unconfirmed":
+                                self.inspect(str(root), work, member, True, packed=packed, torrent=torrent)
+                            else:
+                                self.record(root, f"{path} :: {member}", category, detail)
+                    reason = "archive_members_reviewed"
+        except (OSError, ValueError) as error:
+            reason = str(error) if isinstance(error, ValueError) else "archive_unreadable"
+        self.record(root, path, "archive", reason, {"torrent": torrent})
+        if reason != "archive_members_reviewed":
+            self.block_pending(root, path)
+
+    def inspect(self, source, root, path, dry, *, packed=None, torrent=None):
+        display = f"{packed['archive']} :: {path}" if packed else str(path)
+        context = {"parent": str(path.parent), "torrent": torrent}
         try:
             with media.regular(root, path) as handle:
-                mark = media.fingerprint(handle)
-                if mark[2] < self.min_bytes or time.time_ns() - mark[3] < self.stability * 10**9:
+                actual = media.fingerprint(handle)
+                mark = packed["marker"] if packed else actual
+                if actual[2] < self.min_bytes or (not packed and time.time_ns() - actual[3] < self.stability * 10**9):
+                    self.record(source, display, "unknown", "incomplete_or_unstable", context)
                     return
-                files = self.rows("SELECT * FROM files WHERE source=? AND path=?", (source, str(path)))
+                files = self.rows("SELECT * FROM files WHERE source=? AND path=?", (source, display))
                 if files and json.loads(files[0]["fingerprint"]) == mark and files[0]["status"] in {"organized", "duplicate", "ignored"}:
                     return
-                sidecars = [(entry.name, root, entry.relative_to(root)) for entry in (root / path.parent).iterdir()
-                            if entry.suffix.lower() in self.subtitles and
-                            (entry.stem == path.stem or entry.stem.startswith(path.stem + ".")) and not entry.is_symlink()]
+                with media.directory(root, path.parts[:-1]) as fd:
+                    neighbors = sorted(os.listdir(fd))
+                context["neighbors"] = neighbors[:20]
+                sidecars = [(name, root, path.parent / name) for name in neighbors
+                            if Path(name).suffix.lower() in self.subtitles and
+                            (Path(name).stem == path.stem or Path(name).stem.startswith(path.stem + "."))]
                 try:
                     evidence = media.inspect(handle, sidecars, **self.ocr)
                 except (subprocess.SubprocessError, ValueError, OSError):
                     evidence = [{"type": "unreadable", "confirmed": False}]
-                if media.fingerprint(handle) != mark:
+                if media.fingerprint(handle) != actual:
                     return
         except (ValueError, OSError):
             return
-        decision = media.identify(path.stem)
+        _, _, decision = triage.media_name(path)
         rules = []
-        if self.movie_collision == "remembered":
-            rules = self.rows("SELECT decision FROM rules WHERE pattern=?", (self.movie_rule(path),))
+        if self.movie_collision == "remembered" and not packed:
+            rules = self.rows("SELECT * FROM rules WHERE pattern=? AND active=1", (self.movie_rule(path),))
         if rules:
             decision = json.loads(rules[0]["decision"])
-        elif decision.get("title") and not decision.get("kind"):
-            rules = self.rows("SELECT decision FROM rules WHERE pattern=?", (decision["title"].casefold(),))
+        elif decision.get("title") and not decision.get("kind") and not decision.get("numbering"):
+            rules = self.rows("SELECT * FROM rules WHERE pattern=? AND active=1", (decision["title"].casefold(),))
             if rules:
                 decision.update(json.loads(rules[0]["decision"]))
+        classification = "unknown"
+        if rules:
+            kind = decision.get("kind", "episode")
+            classification = {"episode": "anime_episode", "movie": "anime_movie"}.get(kind, "anime_special")
+        candidates = triage.proposal(path, self.candidate_rows(path), self.similarity_weight)
+        context.update(candidates=candidates, rule=rules[0]["pattern"] if rules else None)
+        context["conflicts"] = [
+            *([] if rules else ["anime_identity_unconfirmed"]),
+            *([] if decision.get("season") is not None else ["season_unconfirmed"]),
+            *([] if decision.get("episode") else ["episode_unconfirmed"]),
+            *([] if any(item["confirmed"] for item in evidence) else ["subtitle_unconfirmed"]),
+            *(["multiple_matches"] if len(candidates) > 1 else []),
+        ]
+        self.record(source, display, classification, "learned_rule" if rules else "review_required", context)
+        for item in evidence:
+            if item["type"] == "external" and item["confirmed"] and rules:
+                subtitle_path = path.parent / item["name"]
+                subtitle_display = f"{packed['archive']} :: {subtitle_path}" if packed else str(subtitle_path)
+                self.record(source, subtitle_display, "anime_subtitle", "validated_sidecar")
         with self.db() as db:
             row = db.execute("""
-                INSERT INTO files(source,path,fingerprint,status,suggestion,evidence,bytes)
-                VALUES (?,?,?,'pending',?,?,?) ON CONFLICT(source,path) DO UPDATE SET
+                INSERT INTO files(source,path,fingerprint,status,suggestion,evidence,bytes,classification,context,packed)
+                VALUES (?,?,?,'pending',?,?,?,?,?,?) ON CONFLICT(source,path) DO UPDATE SET
                 fingerprint=excluded.fingerprint,status='pending',suggestion=excluded.suggestion,
-                evidence=excluded.evidence,bytes=excluded.bytes,updated=unixepoch()
-                WHERE files.fingerprint != excluded.fingerprint OR files.status='pending'
+                evidence=excluded.evidence,bytes=excluded.bytes,updated=unixepoch(),
+                classification=excluded.classification,context=excluded.context,packed=excluded.packed
+                WHERE files.fingerprint != excluded.fingerprint OR files.status IN ('pending','blocked')
                 RETURNING id
-            """, (source, str(path), json.dumps(mark), json.dumps(decision), json.dumps(evidence), mark[2])).fetchone()
-        if row and decision and self.automatic and rules and not dry and any(item["confirmed"] for item in evidence):
+            """, (source, display, json.dumps(mark), json.dumps(decision), json.dumps(evidence), actual[2], classification,
+                  json.dumps(context), json.dumps({**packed, "member": str(path)}) if packed else None)).fetchone()
+        if row and decision and self.automatic and rules and not dry and not packed and any(item["confirmed"] for item in evidence):
             try:
                 self.approve(row["id"], decision)
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as error:
+                self.audit(row["id"], "conflict", str(error))
+
+    @contextmanager
+    def source_material(self, row):
+        root, path = Path(row["source"]), Path(row["path"])
+        if root not in self.sources:
+            raise ValueError("The source mount is no longer configured")
+        mark = json.loads(row["fingerprint"])
+        if not row["packed"]:
+            yield root, path, mark, False
+            return
+        packed = json.loads(row["packed"])
+        container = Path(packed["archive"])
+        if not self.archive_formats or not container.name.lower().endswith(self.archive_formats):
+            raise ValueError("Archive extraction is disabled for this format")
+        with media.regular(root, container) as source:
+            if media.fingerprint(source) != mark:
+                raise ValueError("Archive changed since inspection")
+            with archive.materialize(source, container, self.temporary, self.archive_config) as (work, members):
+                member = Path(packed["member"])
+                if member not in members or media.fingerprint(source) != mark:
+                    raise ValueError("Archive member changed since inspection")
+                with media.regular(work, member) as extracted:
+                    marker = media.fingerprint(extracted)
+                yield work, member, marker, True
+
+    def audit(self, identity, event, detail):
+        with self.db() as db:
+            db.execute("INSERT INTO history(file,event,detail) VALUES (?,?,?)",
+                       (identity, event, json.dumps(detail, ensure_ascii=False)))
 
     @staticmethod
     def movie_rule(path):
@@ -185,6 +389,74 @@ class Organizer:
             raise ValueError("More than one library directory matches this name")
         return matches[0] if matches else preferred
 
+    def placement(self, db, source_path, decision):
+        title = media.safe_component(decision["title"].strip())
+        kind = decision.get("kind", "episode")
+        special = kind != "episode"
+        forced_zero = special and (kind != "movie" or self.movies_in_specials)
+        title = self.directory_name(self.library, (), title)
+        season = 0 if forced_zero else decision["season"]
+        episode = decision.get("episode")
+        release = decision.get("release_date")
+        year = decision.get("year")
+        if release:
+            release_year = date.fromisoformat(release).year
+            if year and release_year != year:
+                raise ValueError("Release date and year do not match")
+            year = release_year
+        if not episode and kind == "movie" and forced_zero and self.movie_year_number:
+            episode = year
+        upper = 9999 if season == 0 else 999
+        if not 0 <= season <= 99 or not episode or not 1 <= episode <= upper:
+            raise ValueError("Enter a valid season and episode or a release year for a movie")
+        match_id = decision.get("library_match")
+        example = None
+        if match_id:
+            match = db.execute("SELECT path,fingerprint FROM inventory WHERE id=?", (match_id,)).fetchone()
+            if not match:
+                raise ValueError("Review a current library match before using its naming")
+            example = Path(match["path"])
+            title = media.safe_component(example.parts[0])
+            with media.regular(self.library, example) as existing:
+                if media.fingerprint(existing) != json.loads(match["fingerprint"]):
+                    raise ValueError("The library example changed; refresh the inventory")
+        folder = self.specials_dir if season == 0 else f"Season {season:02d}"
+        folder = self.directory_name(self.library, (title,), folder)
+        stem = f"{title} - S{season:02d}E{episode:02d}"
+        if example:
+            folder = example.parts[1]
+            stem = triage.existing_name(example, season, episode)
+        if special and decision.get("original_title") and not example:
+            label = media.safe_component(decision["original_title"].strip())
+            stem += f" - {label}"
+        destination = Path(title, folder, media.safe_component(stem + source_path.suffix.lower()))
+        if season == 0:
+            slot = f"{title} - S00E{episode:02d}"
+            try:
+                with media.directory(self.library, (title, folder)) as fd:
+                    names = os.listdir(fd)
+            except FileNotFoundError:
+                names = []
+            if any(name != destination.name and Path(name).suffix.lower() in self.videos
+                   and (Path(name).stem == slot or Path(name).stem.startswith(slot + " - "))
+                   for name in names):
+                raise ValueError("Special episode number already assigned. Choose a different episode explicitly")
+        return Placement(destination, season, episode, kind, year, example)
+
+    def preview(self, identity, decision):
+        with self.db() as db:
+            row = db.execute("SELECT * FROM files WHERE id=? AND status='pending'", (identity,)).fetchone()
+            if not row:
+                raise ValueError("File is not pending")
+            path = Path(json.loads(row["packed"])["member"] if row["packed"] else row["path"])
+            placement = self.placement(db, path, decision)
+        try:
+            with media.regular(self.library, placement.destination):
+                exists = True
+        except FileNotFoundError:
+            exists = False
+        return {"destination": str(placement.destination), "exists": exists}
+
     def approve(self, identity, decision):
         if self.dry:
             raise ValueError("Disable dry-run before approving copies")
@@ -193,79 +465,63 @@ class Organizer:
             row = db.execute("SELECT * FROM files WHERE id=? AND status='pending'", (identity,)).fetchone()
             if not row:
                 raise ValueError("File is not pending")
-            title = media.safe_component(decision["title"].strip())
-            kind = decision.get("kind", "episode")
-            special = kind != "episode"
-            forced_zero = special and (kind != "movie" or self.movies_in_specials)
-            title = self.directory_name(self.library, (), title)
-            season = 0 if forced_zero else decision["season"]
-            episode = decision.get("episode")
-            release = decision.get("release_date")
-            year = decision.get("year")
-            if release:
-                release_year = date.fromisoformat(release).year
-                if year and release_year != year:
-                    raise ValueError("Release date and year do not match")
-                year = release_year
-            if not episode and kind == "movie" and forced_zero and self.movie_year_number:
-                episode = year
-            upper = 9999 if season == 0 else 999
-            if not 0 <= season <= 99 or not episode or not 1 <= episode <= upper:
-                raise ValueError("Enter a valid season and episode or a release year for a movie")
+            classified_path = Path(json.loads(row["packed"])["member"] if row["packed"] else row["path"])
+            category, reason = triage.classify(classified_path, self.videos, self.subtitles, self.excluded)
+            if reason != "anime_identity_unconfirmed":
+                raise ValueError("This content is excluded by the current classification policy")
+            applied = json.loads(row["context"]).get("rule")
+            active = applied and db.execute("SELECT 1 FROM rules WHERE pattern=? AND active=1", (applied,)).fetchone()
+            if (row["classification"] not in triage.ANIME or not active) and not decision.get("confirm_anime"):
+                raise ValueError("Confirm that the content is anime before copying")
+            placement = self.placement(db, classified_path, decision)
+            destination = placement.destination
+            title, folder = destination.parts[:2]
+            stem = destination.stem
+            season, episode = placement.season, placement.episode
+            kind, year = placement.kind, placement.year
+            special, example = kind != "episode", placement.example
             evidence = json.loads(row["evidence"])
             if any(item["type"] == "unreadable" for item in evidence):
                 raise ValueError("Reprocess the video after it is complete")
             if not any(item["confirmed"] for item in evidence) and not decision.get("allow_unverified"):
                 raise ValueError("Explicit approval is required for unverified subtitles")
-            root, path = Path(row["source"]), Path(row["path"])
-            if root not in self.sources:
-                raise ValueError("The source mount is no longer configured")
-            folder = self.specials_dir if season == 0 else f"Season {season:02d}"
-            folder = self.directory_name(self.library, (title,), folder)
-            stem = f"{title} - S{season:02d}E{episode:02d}"
-            if special and decision.get("original_title"):
-                label = media.safe_component(decision["original_title"].strip())
-                stem += f" - {label}"
-            destination = Path(title, folder, media.safe_component(stem + path.suffix.lower()))
-            if season == 0:
-                slot = f"{title} - S00E{episode:02d}"
-                try:
-                    with media.directory(self.library, (title, folder)) as fd:
-                        names = os.listdir(fd)
-                except FileNotFoundError:
-                    names = []
-                if any(name != destination.name and Path(name).suffix.lower() in self.videos
-                       and (Path(name).stem == slot or Path(name).stem.startswith(slot + " - "))
-                       for name in names):
-                    raise ValueError("Special episode number already assigned. Choose a different episode explicitly")
-            duplicated = False
-            with media.regular(root, path) as source:
-                mark = json.loads(row["fingerprint"])
-                if media.fingerprint(source) != mark:
-                    raise ValueError("Source changed since inspection")
-                try:
-                    with media.regular(self.library, destination) as current:
-                        duplicated = media.checksum(source) == media.checksum(current)
-                except FileNotFoundError:
-                    media.copy(self.library, destination.parts, source, mark, self.verify)
-                else:
-                    if not duplicated:
-                        raise ValueError("Destination conflict. Choose a different title or episode")
-            for item in evidence:
-                if item["type"] != "external" or not item["confirmed"]:
-                    continue
-                subtitle = Path(media.safe_component(item["name"]))
-                target = Path(title, folder, f"{stem}.pt{subtitle.suffix.lower()}")
-                with media.regular(root, path.parent / subtitle) as source:
+            with self.source_material(row) as (root, path, mark, packed):
+                duplicated = False
+                with media.regular(root, path) as source:
+                    if media.fingerprint(source) != mark:
+                        raise ValueError("Source changed since inspection")
                     try:
-                        media.copy(self.library, target.parts, source, item["fingerprint"], self.verify)
-                    except FileExistsError:
-                        with media.regular(self.library, target) as prior:
-                            if media.checksum(source) != media.checksum(prior):
-                                raise ValueError("Subtitle destination conflict")
+                        with media.regular(self.library, destination) as current:
+                            duplicated = media.checksum(source) == media.checksum(current)
+                    except FileNotFoundError:
+                        media.copy(self.library, destination.parts, source, mark, self.verify)
+                    else:
+                        if not duplicated:
+                            raise ValueError("Destination conflict. Choose a different title or episode")
+                for item in evidence:
+                    if item["type"] != "external" or not item["confirmed"]:
+                        continue
+                    subtitle = Path(media.safe_component(item["name"]))
+                    target = Path(title, folder, f"{stem}.pt{subtitle.suffix.lower()}")
+                    with media.regular(root, path.parent / subtitle) as source:
+                        try:
+                            media.copy(self.library, target.parts, source, media.fingerprint(source) if packed else item["fingerprint"], self.verify)
+                        except FileExistsError:
+                            with media.regular(self.library, target) as prior:
+                                if media.checksum(source) != media.checksum(prior):
+                                    raise ValueError("Subtitle destination conflict")
             status = "duplicate" if duplicated else "organized"
-            db.execute("UPDATE files SET status=?,destination=?,updated=unixepoch() WHERE id=?", (status, str(destination), identity))
-            db.execute("INSERT INTO history(file,event) VALUES (?,?)", (identity, status))
+            category = {"episode": "anime_episode", "movie": "anime_movie"}.get(kind, "anime_special")
+            db.execute("UPDATE files SET status=?,destination=?,classification=?,updated=unixepoch() WHERE id=?",
+                       (status, str(destination), category, identity))
+            db.execute("UPDATE downloads SET category=?,reason='approved' WHERE source=? AND path=?",
+                       (category, row["source"], row["path"]))
+            db.execute("INSERT INTO history(file,event,detail) VALUES (?,?,?)",
+                       (identity, status, json.dumps({"destination": str(destination), "season": season,
+                                                     "episode": episode, "kind": kind, "library_example": str(example) if example else None})))
+            rule = json.loads(row["context"]).get("rule")
+            if rule:
+                db.execute("UPDATE rules SET applied=applied+1 WHERE pattern=?", (rule,))
             if special:
                 metadata = {key: decision.get(key) for key in (
                     "original_title", "alternate_titles", "release_date", "watch_order",
@@ -273,30 +529,35 @@ class Organizer:
                 )}
                 metadata.update(title=title, kind=kind, season=season, episode=episode, year=year)
                 db.execute("INSERT OR REPLACE INTO specials(file,metadata) VALUES (?,?)", (identity, json.dumps(metadata)))
-            parsed = media.identify(path.stem)
-            if decision.get("remember") and kind == "movie" and self.movie_collision == "remembered":
+            _, _, parsed = triage.media_name(path)
+            if decision.get("remember") and not packed and kind == "movie" and self.movie_collision == "remembered":
                 remembered = dict(decision, title=title, episode=episode, allow_unverified=False, remember=False)
-                db.execute("INSERT OR REPLACE INTO rules(pattern,decision) VALUES (?,?)",
-                           (self.movie_rule(path), json.dumps(remembered)))
+                self.save_rule(db, self.movie_rule(path), remembered, identity, 100)
                 db.execute("INSERT INTO history(file,event) VALUES (?,?)", (identity, "learned_movie_slot"))
             elif decision.get("remember") and not special and parsed.get("title"):
-                db.execute("INSERT OR REPLACE INTO rules(pattern,decision) VALUES (?,?)",
-                           (parsed["title"].casefold(), json.dumps({"title": title})))
+                self.save_rule(db, parsed["title"].casefold(), {"title": title}, identity, 10)
                 db.execute("INSERT INTO history(file,event) VALUES (?,?)", (identity, "learned_rule"))
             if self.knowledge:
                 db.execute("INSERT INTO tasks(kind) SELECT 'export' WHERE NOT EXISTS "
                            "(SELECT 1 FROM tasks WHERE kind='export' AND status='queued')")
             return status
 
+    @staticmethod
+    def save_rule(db, pattern, decision, identity, priority):
+        db.execute("""INSERT INTO rules(pattern,decision,origin,created,priority)
+                      VALUES (?,?,?,unixepoch(),?) ON CONFLICT(pattern) DO UPDATE SET
+                      decision=excluded.decision, origin=excluded.origin, priority=excluded.priority,
+                      updated=unixepoch(), active=1""", (pattern, json.dumps(decision), identity, priority))
+
     def export(self):
         if not self.knowledge:
             raise ValueError("Knowledge export is disabled")
-        rows = self.rows("SELECT destination,status,updated FROM files WHERE destination IS NOT NULL ORDER BY destination")
+        rows = self.rows("SELECT destination,status,updated FROM files WHERE destination IS NOT NULL AND status IN ('organized','duplicate') ORDER BY destination")
         content = "# Biblioteca de animes\n\n" + "".join(
             f"- {json.dumps(row['destination'], ensure_ascii=False)} — {row['status']} — Unix {row['updated']}\n"
             for row in rows)
         specials = self.rows("SELECT specials.metadata,files.destination FROM specials JOIN files ON files.id=specials.file "
-                             "ORDER BY files.destination")
+                             "WHERE files.status IN ('organized','duplicate') ORDER BY files.destination")
         if specials:
             content += "\n## Conteúdo especial e ordem de exibição\n\n"
             for row in specials:
@@ -305,4 +566,9 @@ class Organizer:
                 entry["watch_order"] = entry.get("watch_order") or "Inconclusiva; requer confirmação"
                 entry["canon"] = entry.get("canon") or "unknown"
                 content += "- " + json.dumps(entry, ensure_ascii=False) + "\n"
+        rules = self.rows("SELECT pattern,decision,priority FROM rules WHERE active=1 ORDER BY priority DESC,pattern")
+        if rules:
+            content += "\n## Regras confirmadas\n\n"
+            for row in rules:
+                content += "- " + json.dumps({**row, "decision": json.loads(row["decision"])}, ensure_ascii=False) + "\n"
         media.publish(self.knowledge, ("catalogo.md",), lambda f: f.write(content.encode()), replace=True)

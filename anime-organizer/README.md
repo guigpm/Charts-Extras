@@ -44,3 +44,23 @@ nome não seguem a automação de episódios regulares. A configuração
 exata sem distinção de caixa. Com `OCR_FRAMES` maior que zero, o Tesseract
 avalia amostras distribuídas da parte inferior do vídeo. A detecção exige
 trechos distintos em posições diferentes. O OCR vem desligado.
+
+## Triagem e inventário em 0.2.0
+
+A Central de Resolução mostra a origem, a classificação, as evidências
+de FFprobe, os conflitos e exemplos da biblioteca. Um arquivo incerto
+exige confirmação de que é anime. Similaridade de nome e grupo é uma
+sugestão e nunca habilita cópia automática. Selecionar um exemplo válido
+reutiliza a grafia da pasta e a parte fixa do nome; somente o número
+do episódio é recalculado. A prévia usa a mesma regra da cópia.
+
+A integração opcional com qBittorrent consulta o inventário e usa os
+caminhos mapeados para registrar evidências por arquivo. Em modo estrito,
+uma origem mapeada só avança com torrent concluído e arquivo estável.
+O login é a única requisição POST ao qBittorrent.
+
+A extração opcional aceita ZIP e TAR/GZIP, com limites de tempo, memória,
+espaço, arquivos e bytes. Um processo separado extrai exclusivamente
+candidatos de mídia e legendas em diretório temporário. A profundidade de
+arquivos aninhados é zero. RAR, 7Z, multipartes e arquivos que exigem senha
+ficam para revisão. A aprovação reabre o arquivo e verifica sua identidade.

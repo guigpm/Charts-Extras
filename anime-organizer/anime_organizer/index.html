@@ -26,10 +26,14 @@ small,p{overflow-wrap:anywhere}
 <button data-op="/api/tasks/scan">Varrer origens</button>
 <button data-op="/api/tasks/dry-run">Simular</button>
 <button data-op="/api/rag/sync" id="sync">Exportar Markdown</button>
+<button data-op="/api/tasks/inventory">Inventariar biblioteca</button>
 <button id="refresh">Atualizar</button>
 </header>
 <p id="notice" role="alert"></p>
-<section><h2>Aprovações</h2><div id="approvals"></div></section>
+<section><h2>Central de Resolução</h2><div id="approvals"></div></section>
+<section><h2>Triagem dos downloads</h2><div id="downloads"></div></section>
+<section><h2>Inventário da biblioteca</h2><div id="inventory"></div></section>
+<section><h2>Regras aprendidas</h2><div id="rules"></div></section>
 <section><h2>Biblioteca</h2><div id="library"></div></section>
 <section><h2>Tarefas</h2><div id="tasks"></div></section>
 <script>
@@ -57,21 +61,48 @@ function field(form, label, name, value, type='text') {
   return input;
 }
 async function refresh() {
-  const [status, pending, library, tasks] = await Promise.all(
-    ['/api/status','/api/approvals','/api/animes','/api/tasks'].map(path => api(path))
+  const [status, pending, library, tasks, downloads, inventory, rules] = await Promise.all(
+    ['/api/status','/api/approvals','/api/animes','/api/tasks','/api/downloads','/api/inventory','/api/rules'].map(path => api(path))
   );
   const counts = status.files.map(row => row.status + ' ' + row.count).join(' · ');
   byId('status').textContent = (status.dry_run ? 'Modo de simulação' : 'Gravação habilitada') + (counts ? ' · ' + counts : '');
   byId('sync').hidden = !status.rag;
-  for (const id of ['approvals','library','tasks']) byId(id).replaceChildren();
+  for (const id of ['approvals','library','tasks','downloads','inventory','rules']) byId(id).replaceChildren();
   for (const row of pending) {
     const card = element('article', '', byId('approvals'));
     element('p', row.path, card);
+    element('small', row.source + ' · ' + row.classification, card);
+    const context = JSON.parse(row.context);
+    const summary = element('details','',card);
+    element('summary','Evidências e conflitos',summary);
+    element('p', (context.conflicts || []).join(' · '), summary);
+    if (context.torrent) element('p', 'Torrent: '+context.torrent.name+' · '+context.torrent.category+' · '+context.torrent.tags, summary);
+    if (context.rule) element('p', 'Regra: '+context.rule, summary);
+    if (context.neighbors) element('p', 'Vizinhos: '+context.neighbors.join(', '), summary);
     const evidence = JSON.parse(row.evidence);
     element('small', evidence.some(row => row.confirmed) ? 'Amostra em português detectada' : 'Legenda inconclusiva ou ausente', card);
+    for (const item of evidence) {
+      const detail = item.duration ? 'Duração: ' + item.duration + ' s · Áudio: ' +
+          item.audio.map(audio => audio.codec + ' ' + (audio.language || '')).join(', ') :
+          [item.type,item.name,item.codec,item.language,item.confirmed ? 'português detectado' : ''].filter(Boolean).join(' · ');
+      element('p',detail,summary);
+    }
     const form = element('form', '', card);
     const values = JSON.parse(row.suggestion);
-    field(form,'Série','title',values.title).required = true;
+    const title = field(form,'Série','title',values.title);
+    title.required = true;
+    const matches = element('select','',element('label','Padrão da biblioteca',form));
+    element('option','Selecionar manualmente',matches).value = '';
+    for (const candidate of context.candidates || []) {
+      element('option',candidate.example+' · '+Math.round(candidate.similarity*100)+'% · '+candidate.reason.join(', '),matches).value = candidate.id;
+    }
+    matches.onchange = () => {
+      const match = (context.candidates || []).find(row => row.id === Number(matches.value));
+      if (match) {
+        title.value = match.title;
+        if (match.season !== null) form.elements.season.value = match.season;
+      }
+    };
     field(form,'Temporada','season',values.season,'number').required = true;
     field(form,'Episódio','episode',values.episode,'number');
     const details = element('details','',form);
@@ -97,12 +128,20 @@ async function refresh() {
     for (const [id,text] of Object.entries({unknown:'Desconhecido',canon:'Canônico','non-canon':'Não canônico'})) {
       element('option',text,canon).value = id;
     }
+    field(form,'Confirmo que é anime','confirm_anime',false,'checkbox');
     field(form,'Aceitar legenda inconclusiva','allow_unverified',false,'checkbox');
     field(form,'Memorizar nome','remember',false,'checkbox');
     element('button','Aprovar cópia',form).disabled = status.dry_run;
     const ignore = element('button','Ignorar',form);
     ignore.type = 'button';
-    ignore.onclick = () => act('/api/approvals/'+row.id+'/reject');
+    const classification = element('select','',element('label','Classificar sem copiar',form));
+    for (const category of ['unknown','non_anime_movie','non_anime_series','game','software','auxiliary']) {
+      element('option',category,classification).value = category;
+    }
+    ignore.onclick = () => act('/api/approvals/'+row.id+'/reject',{category:classification.value});
+    const retry = element('button','Reprocessar',form);
+    retry.type = 'button';
+    retry.onclick = () => act('/api/approvals/'+row.id+'/reprocess');
     const ai = element('button','Sugerir com IA',form);
     ai.type = 'button';
     ai.onclick = async () => {
@@ -112,18 +151,50 @@ async function refresh() {
         byId('notice').textContent = 'Confira a sugestão antes de aprovar.';
       } catch(error) { byId('notice').textContent = error.message; }
     };
+    const payload = () => ({
+      title:form.elements.title.value, season:Number(form.season.value), episode:form.episode.value ? Number(form.episode.value) : null,
+      kind:form.elements.kind.value, confidence:form.confidence.value ? Number(form.confidence.value) : null,
+      year:form.year.value ? Number(form.year.value) : null,
+      ...Object.fromEntries(['original_title','alternate_titles','release_date','watch_order','chronology',
+                             'metadata_sources','plex_note','canon'].map(key => [key,form.elements[key].value])),
+      confirm_anime:form.confirm_anime.checked, library_match:matches.value ? Number(matches.value) : null,
+      allow_unverified:form.allow_unverified.checked, remember:form.remember.checked
+    });
+    const preview = element('button','Ver destino',form);
+    preview.type = 'button';
+    const planned = element('p','',form);
+    preview.onclick = async () => {
+      if (!form.reportValidity()) return;
+      try {
+        const result = await api('/api/approvals/'+row.id+'/preview', payload());
+        planned.textContent = result.destination + (result.exists ? ' · já existe' : '');
+      } catch(error) { planned.textContent = error.message; }
+    };
     form.onsubmit = event => {
       event.preventDefault();
-      act('/api/approvals/'+row.id+'/approve',{
-        title:form.elements.title.value, season:Number(form.season.value), episode:form.episode.value ? Number(form.episode.value) : null,
-        kind:form.elements.kind.value, confidence:form.confidence.value ? Number(form.confidence.value) : null, year:form.year.value ? Number(form.year.value) : null,
-        ...Object.fromEntries(['original_title','alternate_titles','release_date','watch_order','chronology',
-                               'metadata_sources','plex_note','canon'].map(key => [key,form.elements[key].value])),
-        allow_unverified:form.allow_unverified.checked, remember:form.remember.checked
-      });
+      act('/api/approvals/'+row.id+'/approve', payload());
     };
   }
   if (!pending.length) element('p','Nenhum arquivo aguardando aprovação.',byId('approvals'));
+  for (const row of downloads) {
+    element('p',row.category+' · '+row.path+' · '+row.reason,byId('downloads'));
+    if (row.category === 'archive' && row.reason !== 'archive_members_reviewed') {
+      element('p',row.path+' · '+row.reason,byId('approvals'));
+    }
+  }
+  for (const row of inventory) element('p',row.path,byId('inventory'));
+  for (const rule of rules) {
+    const card = element('article','',byId('rules'));
+    const decision = JSON.parse(rule.decision);
+    element('p',rule.pattern+' · '+(rule.active ? 'Ativa' : 'Desativada')+' · '+rule.applied+' aplicações',card);
+    const title = field(card,'Nome de destino','rule_title',decision.title);
+    const save = element('button','Salvar',card);
+    save.onclick = () => act('/api/rules',{pattern:rule.pattern,action:'save',title:title.value});
+    const change = element('button',rule.active ? 'Desativar' : 'Ativar',card);
+    change.onclick = () => act('/api/rules',{pattern:rule.pattern,action:rule.active ? 'disable' : 'enable'});
+    const remove = element('button','Excluir regra',card);
+    remove.onclick = () => { if (confirm('Excluir esta regra?')) act('/api/rules',{pattern:rule.pattern,action:'delete'}); };
+  }
   for (const row of library) element('p',row.destination,byId('library'));
   for (const task of tasks) element('p','#'+task.id+' · '+task.kind+' · '+task.status,byId('tasks'));
 }

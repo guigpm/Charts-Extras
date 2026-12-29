@@ -1,0 +1,107 @@
+"""Review candidates based on explicit rules and library evidence."""
+from difflib import SequenceMatcher
+from pathlib import Path
+import re
+import unicodedata
+
+from . import media
+
+
+ARCHIVES = (".zip", ".tar", ".tar.gz", ".tgz", ".rar", ".7z")
+ANIME = {"anime_episode", "anime_movie", "anime_special"}
+CATEGORIES = ANIME | {"anime_subtitle", "non_anime_movie", "non_anime_series",
+                      "game", "software", "archive", "auxiliary", "unknown"}
+GROUP = re.compile(r"^\[([^\]]+)\]\s*")
+QUALITY = re.compile(r"\[(?:\s*(?:\d{3,4}p|4k|x26[45]|h26[45]|hevc|av1|web[- ]?dl|bluray|aac|10bit|8bit)[\s._-]*)+\]", re.I)
+ABSOLUTE = re.compile(r"^(.+?)\s+-\s+(\d{1,3})$", re.I)
+SEASON = re.compile(r"^(?:season\s*|s)(\d{1,2})$", re.I)
+
+
+def normalized(text):
+    text = unicodedata.normalize("NFKC", text).casefold()
+    return " ".join(re.findall(r"[^\W_]+", text))
+
+
+def media_name(path):
+    stem = QUALITY.sub("", path.stem).strip()
+    group = GROUP.match(stem)
+    body = stem[group.end():].strip() if group else stem
+    parsed = media.identify(body)
+    candidate = ABSOLUTE.fullmatch(body)
+    if not parsed and candidate:
+        parsed = {"title": candidate[1], "episode": int(candidate[2]), "numbering": "absolute"}
+    return body, normalized(group[1]) if group else "", parsed
+
+
+def classify(path, videos, subtitles, excluded):
+    name = path.name.casefold()
+    if name.endswith((".!qb", ".part", ".partial", ".crdownload")):
+        return "unknown", "incomplete_download"
+    if name.endswith(ARCHIVES) or re.search(r"\.(?:r\d\d|z\d\d|\d{3})$", name):
+        return "archive", "archive_detected"
+    if path.suffix.casefold() in {".iso", ".rom", ".nsp", ".xci", ".cia", ".gba", ".nds"}:
+        return "game", "game_extension"
+    if path.suffix.casefold() in {".exe", ".msi", ".apk", ".sh", ".bat", ".ps1", ".deb", ".rpm", ".dll", ".py", ".js"}:
+        return "software", "software_extension"
+    if path.suffix.casefold() not in videos:
+        return "auxiliary", "subtitle_unverified" if path.suffix.casefold() in subtitles else "auxiliary_extension"
+    body, _, parsed = media_name(path)
+    title = normalized(parsed.get("title") or body)
+    for prefix in excluded:
+        if title == prefix or title.startswith(prefix + " "):
+            episodic = bool(parsed.get("season") or parsed.get("numbering")) or prefix in {
+                "supernatural", "the big bang theory"
+            }
+            return ("non_anime_series" if episodic else "non_anime_movie"), "configured_exclusion"
+    return "unknown", "anime_identity_unconfirmed"
+
+
+def proposal(path, rows, weight):
+    _, group, parsed = media_name(path)
+    title = normalized(parsed.get("title") or path.stem)
+    by_destination = {}
+    for row in rows:
+        relative = Path(row["path"])
+        if len(relative.parts) < 3 or title == "":
+            continue
+        _, existing_group, existing = media_name(relative)
+        show = relative.parts[0]
+        aliases = [normalized(show), normalized(existing.get("title", ""))]
+        similarity = max(SequenceMatcher(None, title, alias).ratio() for alias in aliases if alias or title)
+        matching_group = bool(group and existing_group == group)
+        season_match = SEASON.fullmatch(relative.parts[1])
+        season = int(season_match[1]) if season_match else None
+        if not season_match and relative.parts[1].casefold() == "specials":
+            season = 0
+        conflict = parsed.get("season") is not None and season is not None and parsed["season"] != season
+        if similarity < 0.55:
+            continue
+        score = round(min(1.0, similarity * weight + (0.08 if matching_group else 0) - (0.22 if conflict else 0)), 3)
+        key = (show, relative.parts[1])
+        reason = ["normalized_name", * (["distribution_group"] if matching_group else []),
+                  * (["season_conflict"] if conflict else [])]
+        candidate = {"id": row["id"], "title": show, "folder": relative.parts[1], "season": season,
+                     "example": str(relative), "similarity": score, "reason": reason}
+        if key not in by_destination or score > by_destination[key]["similarity"]:
+            by_destination[key] = candidate
+    return sorted(by_destination.values(), key=lambda item: (-item["similarity"], item["example"]))[:5]
+
+
+def existing_name(example, season, episode):
+    """Rewrite the episode digits only, using a reviewed library convention."""
+    match = SEASON.fullmatch(example.parts[1])
+    existing_season = int(match[1]) if match else None
+    if existing_season != season and not (season == 0 and example.parts[1].casefold() == "specials"):
+        raise ValueError("The selected library example is in a different season")
+    numbered = re.search(r"(?i)(?<!\w)S(\d{1,2})E(\d{1,4})(?![\dEe]|\.\d|[-–]\d)", example.stem)
+    if numbered:
+        if int(numbered[1]) != season:
+            raise ValueError("The selected example has conflicting season numbering")
+        index = 2
+    else:
+        numbered = re.search(r"\s+-\s+(\d{1,3})(?=\s*\[|$)", example.stem)
+        index = 1
+    if not numbered:
+        raise ValueError("The selected example has no reusable episode pattern")
+    left, right = numbered.span(index)
+    return example.stem[:left] + str(episode).zfill(right - left) + example.stem[right:]

@@ -17,6 +17,8 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
 from .organizer import Organizer
+from .media import safe_component
+from .torrents import TorrentInventory
 
 
 basic = HTTPBasic()
@@ -40,6 +42,19 @@ class Decision(BaseModel):
     plex_note: str = Field(default="", max_length=500)
     allow_unverified: bool = False
     remember: bool = False
+    confirm_anime: bool = False
+    library_match: int | None = Field(default=None, ge=1)
+
+
+class Classification(BaseModel):
+    category: Literal["non_anime_movie", "non_anime_series", "game", "software", "archive", "auxiliary", "unknown"] = "unknown"
+
+
+class RuleUpdate(BaseModel):
+    pattern: str = Field(min_length=1, max_length=512)
+    action: Literal["save", "enable", "disable", "delete"]
+    title: str | None = Field(default=None, max_length=180)
+    episode: int | None = Field(default=None, ge=1, le=9999)
 
 
 def create_app(organizer=None, credentials=None, start_worker=True):
@@ -48,6 +63,12 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         app.state.credentials = credentials or ("admin", os.environ["ADMIN_PASSWORD"])
         if len(app.state.credentials[1]) < 12:
             raise ValueError("Administrator password must have at least 12 characters")
+        torrents = None
+        if os.getenv("QBIT_URL"):
+            torrents = TorrentInventory(
+                os.environ["QBIT_URL"], os.getenv("QBIT_USERNAME", ""), os.getenv("QBIT_PASSWORD", ""),
+                json.loads(os.getenv("QBIT_MAPPINGS", "{}")), os.getenv("QBIT_REQUIRE_COMPLETE", "true") == "true",
+            )
         state = organizer or Organizer(
             os.getenv("DATA_PATH", "/data"), json.loads(os.environ["SOURCES_JSON"]),
             os.getenv("LIBRARY_PATH", "/library"), os.getenv("KNOWLEDGE_PATH") or None,
@@ -64,6 +85,13 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             ocr_frames=int(os.getenv("OCR_FRAMES", "0")),
             ocr_minimum=int(os.getenv("OCR_MINIMUM", "24")),
             ocr_confidence=int(os.getenv("OCR_CONFIDENCE", "65")),
+            excluded=os.getenv("EXCLUDED_TITLES", "Meu Malvado Favorito,Despicable Me,Supernatural,The Big Bang Theory"),
+            similarity_weight=float(os.getenv("SIMILARITY_WEIGHT", "0.92")),
+            archive_formats=os.getenv("ARCHIVE_FORMATS", ""),
+            archive_bytes=int(os.getenv("ARCHIVE_MAX_BYTES", str(16 * 1024**3))),
+            archive_reserve=int(os.getenv("ARCHIVE_RESERVE_BYTES", str(2 * 1024**3))),
+            archive_timeout=int(os.getenv("ARCHIVE_TIMEOUT", "120")),
+            temporary=os.getenv("TEMPORARY_PATH", "/tmp"), torrents=torrents,
         )
         app.state.organizer = state
         interval = int(os.getenv("SCAN_INTERVAL", "0"))
@@ -137,7 +165,30 @@ def create_app(organizer=None, credentials=None, start_worker=True):
 
     @app.get("/api/approvals")
     def approvals(state: Organizer = Depends(auth)):
-        return state.rows("SELECT id,path,suggestion,evidence,bytes FROM files WHERE status='pending' ORDER BY id LIMIT 100")
+        return state.rows("SELECT id,source,path,suggestion,evidence,bytes,classification,context FROM files WHERE status='pending' ORDER BY id LIMIT 100")
+
+    @app.get("/api/downloads")
+    def downloads(offset: int = 0, category: str = "", state: Organizer = Depends(auth)):
+        return state.rows("""SELECT source,path,category,reason,evidence FROM downloads
+                             WHERE ?='' OR category=? ORDER BY updated DESC,path LIMIT 100 OFFSET ?""",
+                          (category, category, max(0, offset)))
+
+    @app.get("/api/inventory")
+    def inventory(offset: int = 0, state: Organizer = Depends(auth)):
+        return state.rows("SELECT id,path,metadata FROM inventory ORDER BY path LIMIT 100 OFFSET ?", (max(0, offset),))
+
+    @app.post("/api/tasks/inventory", status_code=202)
+    def refresh_inventory(state: Organizer = Depends(auth)):
+        return {"id": state.enqueue("inventory")}
+
+    @app.post("/api/approvals/{identity}/reprocess", status_code=202)
+    def reprocess(identity: int, state: Organizer = Depends(auth)):
+        with state.db() as db:
+            result = db.execute("UPDATE files SET status='blocked' WHERE id=? AND status IN ('ignored','blocked','pending')", (identity,))
+            if not result.rowcount:
+                raise HTTPException(409, "File is not eligible for reprocessing")
+            db.execute("INSERT INTO history(file,event) VALUES (?, 'reprocess_requested')", (identity,))
+        return {"id": state.enqueue("scan", dry=True)}
 
     @app.get("/api/history")
     def history(state: Organizer = Depends(auth)):
@@ -146,6 +197,42 @@ def create_app(organizer=None, credentials=None, start_worker=True):
     @app.get("/api/rules")
     def rules(state: Organizer = Depends(auth)):
         return state.rows("SELECT * FROM rules ORDER BY pattern LIMIT 500")
+
+    @app.post("/api/rules")
+    def change_rule(update: RuleUpdate, state: Organizer = Depends(auth)):
+        pattern = update.pattern.strip().casefold()
+        if not pattern:
+            raise HTTPException(400, "Enter a rule condition")
+        with state.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("SELECT * FROM rules WHERE pattern=?", (pattern,)).fetchone()
+            if update.action == "save":
+                try:
+                    title = safe_component((update.title or "").strip())
+                except ValueError as error:
+                    raise HTTPException(400, str(error)) from error
+                decision = json.loads(prior["decision"]) if prior else {}
+                if not prior and pattern.startswith("movie:"):
+                    raise HTTPException(409, "Create a film-number rule when approving that film")
+                if update.episode is not None and not pattern.startswith("movie:"):
+                    raise HTTPException(400, "Episode overrides apply to existing film rules")
+                decision["title"] = title
+                if update.episode is not None:
+                    decision["episode"] = update.episode
+                state.save_rule(db, pattern, decision, prior["origin"] if prior else None, prior["priority"] if prior else 10)
+                if prior and not prior["active"]:
+                    db.execute("UPDATE rules SET active=0 WHERE pattern=?", (pattern,))
+            elif not prior:
+                raise HTTPException(404, "Rule not found")
+            elif update.action == "delete":
+                db.execute("DELETE FROM rules WHERE pattern=?", (pattern,))
+            else:
+                db.execute("UPDATE rules SET active=?,updated=unixepoch() WHERE pattern=?", (update.action == "enable", pattern))
+            db.execute("INSERT INTO history(event,detail) VALUES (?,?)",
+                       ("rule_" + update.action, json.dumps({"pattern": pattern}, ensure_ascii=False)))
+        if state.knowledge:
+            state.enqueue("export")
+        return {"status": update.action}
 
     @app.get("/api/rag/status")
     def rag_status(state: Organizer = Depends(auth)):
@@ -166,13 +253,24 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             raise HTTPException(409, "Knowledge export is disabled")
         return {"id": state.enqueue("export")}
 
+    @app.post("/api/approvals/{identity}/preview")
+    def preview(identity: int, decision: Decision, state: Organizer = Depends(auth)):
+        try:
+            return state.preview(identity, decision.model_dump())
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+        except OSError as error:
+            raise HTTPException(409, "The destination cannot be accessed safely") from error
+
     @app.post("/api/approvals/{identity}/approve")
     def approve(identity: int, decision: Decision, state: Organizer = Depends(auth)):
         try:
             return {"status": state.approve(identity, decision.model_dump())}
         except ValueError as error:
+            state.audit(identity, "conflict", str(error))
             raise HTTPException(409, str(error)) from error
         except OSError as error:
+            state.audit(identity, "filesystem_conflict", type(error).__name__)
             raise HTTPException(409, "Filesystem operation failed. Check space, permissions and destination.") from error
 
     @app.post("/api/approvals/{identity}/suggest")
@@ -202,12 +300,16 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             raise HTTPException(503, "AI unavailable or suggestion inconclusive") from error
 
     @app.post("/api/approvals/{identity}/reject")
-    def reject(identity: int, state: Organizer = Depends(auth)):
+    def reject(identity: int, classification: Classification, state: Organizer = Depends(auth)):
         with state.db() as db:
-            count = db.execute("UPDATE files SET status='ignored' WHERE id=? AND status='pending'", (identity,)).rowcount
-            if not count:
+            row = db.execute("SELECT source,path FROM files WHERE id=? AND status='pending'", (identity,)).fetchone()
+            if not row:
                 raise HTTPException(404, "Pending file not found")
-            db.execute("INSERT INTO history(file,event) VALUES (?, 'ignored')", (identity,))
+            db.execute("UPDATE files SET status='ignored',classification=? WHERE id=?", (classification.category, identity))
+            db.execute("UPDATE downloads SET category=?,reason='admin_classification' WHERE source=? AND path=?",
+                       (classification.category, row["source"], row["path"]))
+            db.execute("INSERT INTO history(file,event,detail) VALUES (?, 'ignored', ?)",
+                       (identity, json.dumps({"category": classification.category})))
         return {"status": "ignored"}
 
     return app

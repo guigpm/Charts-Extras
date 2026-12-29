@@ -184,11 +184,17 @@ def inspect(media, sidecars, *, ocr_frames=0, ocr_minimum=24, ocr_confidence=65)
                          "title": tags.get("title"), "forced": bool(disposition.get("forced")),
                          "default": bool(disposition.get("default")), "confirmed": confirmed})
     for name, root, path in sidecars:
-        with regular(root, path) as handle:
-            data = handle.read(512 * 1024)
-            confirmed = portuguese(data.decode("utf-8-sig", errors="replace")) and "forced" not in name.casefold()
-            evidence.append({"type": "external", "name": name, "confirmed": confirmed,
-                             "fingerprint": fingerprint(handle)})
+        try:
+            with regular(root, path) as handle:
+                data = handle.read(512 * 1024)
+                confirmed = portuguese(data.decode("utf-8-sig", errors="replace")) and "forced" not in name.casefold()
+                evidence.append({"type": "external", "name": name, "confirmed": confirmed,
+                                 "fingerprint": fingerprint(handle)})
+        except (OSError, ValueError):
+            evidence.append({"type": "external", "name": name, "confirmed": False})
+    evidence.append({"type": "media", "confirmed": False, "duration": metadata.get("format", {}).get("duration"),
+                     "audio": [{"codec": stream.get("codec_name"), "language": stream.get("tags", {}).get("language")}
+                               for stream in streams if stream.get("codec_type") == "audio"]})
     if ocr_frames and not any(item["confirmed"] for item in evidence):
         raw_duration = metadata.get("format", {}).get("duration")
         duration = float(raw_duration) if raw_duration and raw_duration != "N/A" else 0

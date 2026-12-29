@@ -5,12 +5,16 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+import zipfile
+import tarfile
 from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
 from anime_organizer import media
 from anime_organizer.app import create_app
 from anime_organizer.organizer import Organizer
+from anime_organizer.torrents import TorrentInventory
 
 
 class OrganizerTest(unittest.TestCase):
@@ -26,7 +30,7 @@ class OrganizerTest(unittest.TestCase):
         self.evidence = patch("anime_organizer.media.inspect", return_value=[{"type": "internal", "confirmed": True}])
         self.evidence.start()
         self.addCleanup(self.evidence.stop)
-        self.decision = {"title": "Anime", "season": 1, "episode": 1, "remember": True}
+        self.decision = {"title": "Anime", "season": 1, "episode": 1, "remember": True, "confirm_anime": True}
 
     def organizer(self, dry=True, auto=False):
         return Organizer(self.data, [self.source], self.library, self.knowledge,
@@ -105,6 +109,119 @@ class OrganizerTest(unittest.TestCase):
         self.assertEqual(rules["episode"], 2016)
         self.assertEqual(rules["year"], 2015)
         self.assertFalse(rules["allow_unverified"])
+
+    def test_mixed_source_classifies_and_requires_anime_confirmation(self):
+        for name in ("Supernatural S01E01.mkv", "The Big Bang Theory S01E01.mkv", "Meu Malvado Favorito.mkv",
+                     "Game.nsp", "Setup.exe", "sample.jpg", "Incomplete.mkv.!qB"):
+            (self.source / name).write_bytes(b"fixture")
+        app = self.organizer(dry=False, auto=True)
+        app.scan()
+        categories = {row["path"]: row["category"] for row in app.rows("SELECT path,category FROM downloads")}
+        self.assertEqual(categories["Supernatural S01E01.mkv"], "non_anime_series")
+        self.assertEqual(categories["The Big Bang Theory S01E01.mkv"], "non_anime_series")
+        self.assertEqual(categories["Meu Malvado Favorito.mkv"], "non_anime_movie")
+        self.assertEqual(categories["Game.nsp"], "game")
+        self.assertEqual(categories["Setup.exe"], "software")
+        self.assertEqual(categories["sample.jpg"], "auxiliary")
+        self.assertEqual(categories["Incomplete.mkv.!qB"], "unknown")
+        self.assertEqual(app.rows("SELECT path FROM files"), [{"path": self.original.name}])
+        with self.assertRaisesRegex(ValueError, "Confirm that"):
+            app.approve(1, dict(self.decision, confirm_anime=False))
+        self.assertEqual(list(self.library.iterdir()), [])
+
+    def test_inventory_suggests_existing_absolute_pattern_but_requires_review(self):
+        existing = self.library / "Anime X/S1/[Grupo] ABC - 03.mkv"
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(b"previous")
+        self.original.unlink()
+        path = self.source / "[Grupo] ABC - 04.mkv"
+        path.write_bytes(b"new")
+        app = self.organizer(dry=False, auto=True)
+        app.scan()
+        record = app.rows("SELECT id,context FROM files")[0]
+        match = json.loads(record["context"])["candidates"][0]
+        self.assertEqual(match["example"], "Anime X/S1/[Grupo] ABC - 03.mkv")
+        self.assertFalse((existing.parent / path.name).exists())
+        chosen = dict(self.decision, episode=4, library_match=match["id"])
+        self.assertEqual(app.preview(record["id"], chosen), {"destination": "Anime X/S1/[Grupo] ABC - 04.mkv", "exists": False})
+        app.approve(record["id"], chosen)
+        self.assertEqual((existing.parent / path.name).read_bytes(), b"new")
+        app.inventory()
+        self.assertEqual(len(app.rows("SELECT path FROM inventory")), 2)
+        existing.unlink()
+        app.inventory()
+        self.assertEqual(len(app.rows("SELECT path FROM inventory")), 1)
+
+    def test_zip_uses_temporary_copies_and_leaves_original_untouched(self):
+        self.original.unlink()
+        container = self.source / "bundle.zip"
+        with zipfile.ZipFile(container, "w") as package:
+            package.writestr("release/Anime S01E01.mkv", b"fixture episode")
+            package.writestr("release/Setup.exe", b"fixture executable")
+        before = container.read_bytes()
+        temporary = self.data / "test-temp"
+        temporary.mkdir()
+        app = Organizer(self.data, [self.source], self.library, self.knowledge, dry=False, stability=0,
+                        min_bytes=1, archive_formats=".zip", archive_reserve=0, temporary=temporary)
+        app.scan()
+        self.assertEqual(app.rows("SELECT path FROM files"), [{"path": "bundle.zip :: release/Anime S01E01.mkv"}])
+        app.approve(1, self.decision)
+        self.assertEqual((self.library / "Anime/Season 01/Anime - S01E01.mkv").read_bytes(), b"fixture episode")
+        self.assertEqual(container.read_bytes(), before)
+        self.assertEqual(list(temporary.iterdir()), [])
+
+    def test_archive_member_layout_and_size_are_validated(self):
+        self.original.unlink()
+        layout = self.source / "layout.zip"
+        with zipfile.ZipFile(layout, "w") as package:
+            package.writestr("other/../Anime S01E01.mkv", b"fixture")
+        source = self.source / "large.tar.gz"
+        with tarfile.open(source, "w:gz") as package:
+            handle = self.data / "Anime S01E01.mkv"
+            handle.write_bytes(b"sample archive policy")
+            package.add(handle, arcname=handle.name)
+        temporary = self.data / "test-temp"
+        temporary.mkdir()
+        app = Organizer(self.data, [self.source], self.library, dry=False, stability=0, min_bytes=1,
+                        archive_formats=".zip,.tar.gz", archive_bytes=16, archive_reserve=0, temporary=temporary)
+        app.scan()
+        self.assertEqual(app.rows("SELECT path FROM files"), [])
+        self.assertEqual(list(temporary.iterdir()), [])
+        reasons = {row["path"]: row["reason"] for row in app.rows("SELECT path,reason FROM downloads")}
+        self.assertEqual(reasons["large.tar.gz"], "archive_size_limit")
+        self.assertIn(reasons["layout.zip"], {"archive_unreadable", "unsafe_member"})
+
+    def test_torrent_api_only_reads_torrent_info_and_blocks_incomplete_file(self):
+        inventory = TorrentInventory("http://qbit.test", "admin", "sample-only", {str(self.source): "/torrent/downloads"})
+        actions = []
+
+        def handler(request):
+            actions.append((request.method, request.url.path))
+            if request.method == "POST":
+                return httpx.Response(200, text="Ok.", headers={"Set-Cookie": "SID=test; Path=/"})
+            self.assertEqual(request.headers["cookie"], "SID=test")
+            return httpx.Response(200, json=[{"name": "Mixed", "content_path": "/torrent/downloads", "progress": 0.9}])
+
+        rows = inventory.fetch(httpx.MockTransport(handler))
+        _, blocked = inventory.evidence(self.source, Path(self.original.name), rows)
+        self.assertEqual(blocked, "torrent_incomplete")
+        self.assertEqual(actions, [("POST", "/api/v2/auth/login"), ("GET", "/api/v2/torrents/info")])
+
+    def test_rule_disable_prevents_reuse_and_export_hides_inactive_rule(self):
+        app = self.organizer(dry=False, auto=True)
+        app.scan()
+        app.approve(1, self.decision)
+        with TestClient(create_app(app, ("admin", "test-only-credential"), False)) as client:
+            response = client.post("/api/rules", auth=("admin", "test-only-credential"),
+                                   json={"pattern": "anime", "action": "disable"})
+            self.assertEqual(response.status_code, 200)
+        (self.source / "Anime S01E02.mkv").write_bytes(b"later")
+        app.scan()
+        self.assertFalse((self.library / "Anime/Season 01/Anime - S01E02.mkv").exists())
+        app.export()
+        data = (self.knowledge / "catalogo.md").read_text()
+        self.assertNotIn("Regras confirmadas", data)
+        self.assertNotIn("S01E02", data)
 
     def test_media_parse_does_not_guess_ambiguous_numbering(self):
         self.assertEqual(media.identify("Anime - Film"), {"kind": "movie"})
