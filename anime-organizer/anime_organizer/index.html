@@ -1,49 +1,80 @@
 <!doctype html>
-<html lang="pt-BR">
+<html lang="pt-BR" data-bs-theme="dark">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Mattioli Anime Organizer</title>
-<style>
-:root{color-scheme:dark;font:16px system-ui;background:#151820;color:#eef2fb}
-body{margin:auto;max-width:72rem;padding:2rem 1rem}
-header{border-bottom:1px solid #485267;padding-bottom:1rem}
-section,article{margin-block:1rem}
-article{background:#242b39;padding:1rem;border-radius:.6rem}
-button,input{font:inherit;border:1px solid #5c6984;border-radius:.35rem;padding:.35rem .65rem}
-button{background:#303c59;color:#fff;cursor:pointer}
-button:focus-visible,input:focus-visible{outline:2px solid #8bc8fa}
-input{background:#171e2d;color:#fff;max-width:100%;box-sizing:border-box}
-label{display:inline-flex;gap:.4rem;align-items:center;margin:.25rem}
-summary{cursor:pointer}
-small,p{overflow-wrap:anywhere}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mattioli Anime Organizer</title>
+  <link rel="stylesheet" href="/assets/bootstrap.min.css">
+  <link rel="stylesheet" href="/assets/dashboard.css">
 </head>
 <body>
-<header>
-<h1>Mattioli Anime Organizer</h1>
-<p id="status" role="status"></p>
-<button data-op="/api/tasks/scan" data-operational>Varrer origens</button>
-<button data-op="/api/tasks/dry-run">Executar teste</button>
-<button data-op="/api/rag/sync" id="sync">Exportar Markdown</button>
-<button data-op="/api/tasks/inventory" data-operational>Inventariar biblioteca</button>
-<button id="refresh">Atualizar</button>
-</header>
-<p id="notice" role="alert"></p>
-<section id="simulation"><h2>Resultado esperado</h2>
-<p id="simulation-status" role="status"></p>
-<p>Os caminhos abaixo são previsões. Revise os itens e as colisões antes de desativar o TESTE.</p>
-<div id="simulation-items"></div>
-<button id="simulation-more" hidden>Ver mais resultados</button>
-</section>
-<section data-test-hidden><h2>Central de Resolução</h2><div id="approvals"></div></section>
-<section><h2>Fontes de metadados</h2><div id="metadata-settings"></div></section>
-<section><h2>Inclusões e exclusões</h2><div id="content-decisions"></div></section>
-<section><h2>Triagem dos downloads</h2><div id="downloads"></div></section>
-<section><h2>Inventário da biblioteca</h2><div id="inventory"></div></section>
-<section data-test-hidden><h2>Regras aprendidas</h2><div id="rules"></div></section>
-<section><h2>Biblioteca</h2><div id="library"></div></section>
-<section><h2>Tarefas</h2><div id="tasks"></div></section>
+<div class="app-shell">
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">AO</span><span>Mattioli<br>Anime Organizer</span></div>
+    <nav class="nav nav-pills flex-column gap-2" role="tablist" aria-label="Navegação do aplicativo">
+      <button class="nav-link active" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#overview" aria-selected="true">Acompanhamento</button>
+      <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#review">Triagem</button>
+      <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#collection">Biblioteca</button>
+      <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#settings">Metadados</button>
+    </nav>
+  </aside>
+  <main>
+    <header class="top">
+      <div><h1>Painel de organização</h1><div id="status" class="text-body-secondary" role="status"></div></div>
+      <div class="d-flex flex-wrap gap-2">
+        <button class="btn btn-outline-secondary" type="button" data-op="/api/tasks/scan" data-operational>Varrer origens</button>
+        <button class="btn btn-primary" type="button" data-op="/api/tasks/dry-run">Executar teste</button>
+        <button class="btn btn-outline-secondary" type="button" id="refresh">Atualizar</button>
+      </div>
+    </header>
+    <div id="notice" class="alert alert-secondary" role="status"></div>
+    <div class="tab-content">
+      <div class="tab-pane active show" id="overview" role="tabpanel">
+        <section class="panel job-panel" aria-labelledby="current-job">
+          <div class="d-flex align-items-start justify-content-between gap-2">
+            <div><h2 id="current-job">Tarefa atual</h2><p id="job-phase" class="text-body-secondary">Consultando tarefas…</p></div>
+            <strong id="job-percent">—</strong>
+          </div>
+          <div id="job-progress" class="progress mb-3" role="progressbar" aria-label="Progresso da etapa" aria-valuemin="0" aria-valuemax="100">
+            <div id="job-bar" class="progress-bar" style="width:0%"></div>
+          </div>
+          <p id="job-path"></p>
+          <div class="metrics">
+            <div><small>Arquivos na etapa</small><strong id="job-count">—</strong></div>
+            <div><small>Decorrido</small><strong id="job-elapsed">—</strong></div>
+            <div><small>Restante na etapa</small><strong id="job-eta">—</strong></div>
+          </div>
+        </section>
+        <section class="panel" id="simulation"><h2>Resultado esperado</h2>
+          <p id="simulation-status" class="text-body-secondary" role="status"></p>
+          <div id="simulation-items"></div>
+          <button class="btn btn-outline-secondary" type="button" id="simulation-more" hidden>Ver mais resultados</button>
+        </section>
+        <section class="panel"><h2>Fila e histórico</h2><div id="tasks"></div></section>
+      </div>
+      <div class="tab-pane" id="review" role="tabpanel">
+        <section class="panel" data-test-hidden><h2>Central de Resolução</h2><div id="approvals"></div></section>
+        <section class="panel"><h2>Inclusões e exclusões</h2><div id="content-decisions"></div></section>
+        <section class="panel"><h2>Downloads</h2><div id="downloads"></div></section>
+      </div>
+      <div class="tab-pane" id="collection" role="tabpanel">
+        <section class="panel"><div class="d-flex justify-content-between gap-2 flex-wrap"><h2>Inventário</h2>
+          <button class="btn btn-outline-secondary" data-op="/api/tasks/inventory" data-operational>Inventariar biblioteca</button></div>
+          <div id="inventory"></div>
+        </section>
+        <section class="panel"><div class="d-flex justify-content-between gap-2 flex-wrap"><h2>Biblioteca organizada</h2>
+          <button class="btn btn-outline-secondary" data-op="/api/rag/sync" id="sync">Exportar Markdown</button></div>
+          <div id="library"></div>
+        </section>
+      </div>
+      <div class="tab-pane" id="settings" role="tabpanel">
+        <section class="panel"><h2>Fontes de metadados</h2><div id="metadata-settings"></div></section>
+        <section class="panel" data-test-hidden><h2>Regras aprendidas</h2><div id="rules"></div></section>
+      </div>
+    </div>
+  </main>
+</div>
+<script src="/assets/bootstrap.bundle.min.js"></script>
 <script>
 const byId = id => document.getElementById(id);
 async function api(path, data) {
@@ -57,6 +88,8 @@ async function api(path, data) {
 function element(tag, text, parent) {
   const node = document.createElement(tag);
   node.textContent = text;
+  if (tag === 'button') node.className = 'btn btn-sm btn-outline-secondary';
+  if (tag === 'select') node.className = 'form-select form-select-sm';
   parent.append(node);
   return node;
 }
@@ -64,6 +97,7 @@ function field(form, label, name, value, type='text') {
   const wrapper = element('label', label, form);
   const input = element('input', '', wrapper);
   input.type = type;
+  input.className = type === 'checkbox' ? 'form-check-input' : 'form-control form-control-sm';
   input.name = name;
   if (type !== 'checkbox') input.value = value ?? '';
   return input;
@@ -300,7 +334,7 @@ async function refresh() {
     remove.onclick = () => { if (confirm('Excluir esta regra?')) act('/api/rules',{pattern:rule.pattern,action:'delete'}); };
   }
   for (const row of library) element('p',row.destination,byId('library'));
-  for (const task of tasks) element('p','#'+task.id+' · '+task.kind+' · '+task.status,byId('tasks'));
+  for (const task of tasks) element('p','#'+task.id+' · '+(jobKinds[task.kind] || task.kind)+' · '+(jobStates[task.status] || task.status),byId('tasks'));
 }
 let simulationOffset = 0;
 let simulationTask = null;
@@ -343,6 +377,49 @@ async function loadSimulation(append=false) {
   }
 }
 byId('simulation-more').onclick = () => loadSimulation(true).catch(error => byId('notice').textContent = error.message);
+const jobKinds = {scan:'Varredura', inventory:'Inventário', export:'Exportação'};
+const jobStates = {queued:'Na fila', running:'Em andamento', done:'Concluído', failed:'Falhou', skipped:'Ignorado'};
+const phases = {preparing:'Preparando', count_library:'Contando arquivos da biblioteca', inventory:'Inventariando biblioteca',
+  torrent_status:'Consultando torrents', count_sources:'Contando arquivos nas origens', scanning:'Analisando arquivos',
+  writing_report:'Gerando o resultado esperado', exporting:'Exportando Markdown'};
+function duration(seconds) {
+  if (seconds === null || seconds === undefined) return '—';
+  const minutes = Math.floor(seconds / 60);
+  return minutes ? minutes + ' min ' + (seconds % 60) + ' s' : seconds + ' s';
+}
+let lastFinished = null;
+async function refreshProgress() {
+  try {
+    const task = await api('/api/tasks/current');
+    const running = task?.status === 'running';
+    const percent = task?.percent;
+    const bar = byId('job-bar');
+    const progress = byId('job-progress');
+    byId('job-phase').textContent = task ? '#' + task.id + ' · ' +
+      (task.dry ? 'Teste' : jobKinds[task.kind] || task.kind) + ' · ' +
+      (running ? phases[task.phase] || task.phase : jobStates[task.status] || task.status) : 'Nenhuma tarefa em execução';
+    byId('job-path').textContent = task?.path || '';
+    byId('job-percent').textContent = percent == null ? '—' : percent + '%';
+    byId('job-count').textContent = task?.total == null ? '—' : task.done + ' / ' + task.total;
+    byId('job-elapsed').textContent = duration(task?.elapsed_seconds);
+    byId('job-eta').textContent = task?.eta_seconds == null ? (running ? 'Calculando…' : '—') : '≈ ' + duration(task.eta_seconds);
+    bar.style.width = (percent ?? (running ? 100 : 0)) + '%';
+    bar.classList.toggle('progress-bar-striped', running && percent == null);
+    bar.classList.toggle('progress-bar-animated', running && percent == null);
+    if (percent == null) progress.removeAttribute('aria-valuenow');
+    else progress.setAttribute('aria-valuenow', percent);
+    if (task && !running && lastFinished !== task.id) {
+      lastFinished = task.id;
+      const tasks = await api('/api/tasks');
+      byId('tasks').replaceChildren();
+      for (const row of tasks) element('p','#'+row.id+' · '+(jobKinds[row.kind] || row.kind)+' · '+(jobStates[row.status] || row.status),byId('tasks'));
+    }
+  } catch(error) {
+    byId('job-phase').textContent = 'Não foi possível consultar o progresso.';
+  } finally {
+    setTimeout(refreshProgress, 1500);
+  }
+}
 async function act(path, body={}) {
   try { await api(path, body); await refresh(); await loadSimulation(); byId('notice').textContent = path === '/api/content-decisions' ? 'Classificação salva. Faça uma nova varredura para atualizar a fila operacional.' : 'Operação registrada.'; }
   catch(error){byId('notice').textContent = error.message;}
@@ -351,6 +428,7 @@ document.querySelectorAll('[data-op]').forEach(button => button.onclick = () => 
 byId('refresh').onclick = () => Promise.all([refresh(),loadSimulation()]).catch(error => byId('notice').textContent = error.message);
 loadMetadata().catch(error => byId('notice').textContent = error.message);
 byId('refresh').click();
+refreshProgress();
 </script>
 </body>
 </html>

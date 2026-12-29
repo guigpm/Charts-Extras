@@ -11,6 +11,7 @@ import stat
 import subprocess
 from tempfile import TemporaryDirectory
 import time
+from threading import Lock
 
 from . import archive, media, triage
 
@@ -68,6 +69,43 @@ class Placement:
     example: Path | None
 
 
+class TaskProgress:
+    def __init__(self):
+        self.lock = Lock()
+        self.task = None
+
+    def start(self, task):
+        with self.lock:
+            self.task = {"id": task["id"], "kind": task["kind"], "dry": bool(task["dry"]),
+                         "status": "running", "started": time.monotonic(), "phase_started": time.monotonic(),
+                         "phase": "preparing", "path": "", "done": 0, "total": None}
+
+    def phase(self, phase, total=None):
+        self.update(phase=phase, total=total, done=0, path="", phase_started=time.monotonic())
+
+    def update(self, **fields):
+        with self.lock:
+            if self.task and self.task["status"] == "running":
+                self.task.update(fields)
+
+    def snapshot(self):
+        with self.lock:
+            if not self.task:
+                return None
+            task = dict(self.task)
+        now = task.pop("finished", time.monotonic())
+        phase_elapsed = now - task.pop("phase_started")
+        task["elapsed_seconds"] = round(now - task.pop("started"))
+        done, total = task["done"], task["total"]
+        running = task["status"] == "running"
+        task["percent"] = round(done * 100 / total) if total else (100 if task["status"] == "done" else None)
+        task["eta_seconds"] = round(phase_elapsed * (total - done) / done) if running and total and done >= 3 else None
+        return task
+
+    def finish(self, status):
+        self.update(status=status, finished=time.monotonic(), path="")
+
+
 class Organizer:
     def __init__(self, data, sources, library, knowledge=None, *, stability=120, min_bytes=1048576,
                  video_extensions=".mkv,.mp4", subtitle_extensions=".srt,.ass,.ssa,.vtt",
@@ -77,6 +115,7 @@ class Organizer:
                  excluded="",
                  similarity_weight=0.92, archive_formats="", archive_bytes=16 * 1024**3,
                  archive_reserve=2 * 1024**3, archive_timeout=120, temporary="/tmp", torrents=None):
+        self.progress = TaskProgress()
         self.database = Path(data) / "organizer.sqlite3"
         self.sources = [Path(path) for path in sources]
         self.library = Path(library)
@@ -167,6 +206,7 @@ class Organizer:
             if not task:
                 return
             db.execute("UPDATE tasks SET status='running', started=unixepoch() WHERE id=?", (task["id"],))
+        self.progress.start(task)
         status, detail = "done", None
         try:
             if task["kind"] == "scan":
@@ -184,6 +224,7 @@ class Organizer:
             status, detail = "failed", type(error).__name__
         with self.db() as db:
             db.execute("UPDATE tasks SET status=?, detail=? WHERE id=?", (status, detail, task["id"]))
+        self.progress.finish(status)
 
     def record(self, root, path, category, reason, evidence=None):
         with self.db() as db:
@@ -221,34 +262,46 @@ class Organizer:
 
     def scan(self, dry=False):
         self.inventory()
+        self.progress.phase("torrent_status")
         torrents = self.torrents.fetch() if self.torrents else None
-        for root in self.sources:
-            for folder, dirs, names in os.walk(root, followlinks=False):
+        for root, relative in self.walk_files(self.sources, "scanning"):
+            category, reason = triage.classify(relative, self.videos, self.subtitles, self.excluded)
+            torrent, blocked = self.torrents.evidence(root, relative, torrents) if self.torrents else (None, None)
+            context = {"parent": str(relative.parent), "torrent": torrent}
+            manual = self.content_decision(root, relative) if category == "unknown" else None
+            if manual and manual not in triage.ANIME:
+                self.record(root, relative, manual, "admin_excluded", context)
+                self.block_pending(root, relative)
+            elif blocked and category in {"archive", "unknown"}:
+                self.record(root, relative, category, blocked, context)
+                self.block_pending(root, relative)
+            elif reason == "anime_identity_unconfirmed":
+                self.inspect(str(root), root, relative, dry or self.dry, torrent=torrent)
+            elif category == "archive":
+                if dry or self.dry:
+                    self.record(root, relative, category, "archive_not_extracted_in_test", context)
+                else:
+                    self.scan_archive(root, relative, torrent=torrent)
+            else:
+                self.record(root, relative, category, reason, context)
+
+    def walk_files(self, roots, phase, *, suffixes=None, onerror=None):
+        self.progress.phase("count_library" if phase == "inventory" else "count_sources")
+        files = []
+        for root in roots:
+            for folder, dirs, names in os.walk(root, followlinks=False, onerror=onerror):
+                self.progress.update(path=folder)
                 dirs[:] = sorted(d for d in dirs if not d.startswith("."))
                 for name in sorted(names):
                     path = Path(folder, name)
-                    if name.startswith(".") or path.is_symlink():
+                    if name.startswith(".") or path.is_symlink() or (suffixes and path.suffix.lower() not in suffixes):
                         continue
-                    relative = path.relative_to(root)
-                    category, reason = triage.classify(relative, self.videos, self.subtitles, self.excluded)
-                    torrent, blocked = self.torrents.evidence(root, relative, torrents) if self.torrents else (None, None)
-                    context = {"parent": str(relative.parent), "torrent": torrent}
-                    manual = self.content_decision(root, relative) if category == "unknown" else None
-                    if manual and manual not in triage.ANIME:
-                        self.record(root, relative, manual, "admin_excluded", context)
-                        self.block_pending(root, relative)
-                    elif blocked and category in {"archive", "unknown"}:
-                        self.record(root, relative, category, blocked, context)
-                        self.block_pending(root, relative)
-                    elif reason == "anime_identity_unconfirmed":
-                        self.inspect(str(root), root, relative, dry or self.dry, torrent=torrent)
-                    elif category == "archive":
-                        if dry or self.dry:
-                            self.record(root, relative, category, "archive_not_extracted_in_test", context)
-                        else:
-                            self.scan_archive(root, relative, torrent=torrent)
-                    else:
-                        self.record(root, relative, category, reason, context)
+                    files.append((root, path.relative_to(root)))
+        self.progress.phase(phase, len(files))
+        for position, (root, path) in enumerate(files):
+            self.progress.update(path=str(root / path), done=position)
+            yield root, path
+            self.progress.update(done=position + 1)
 
     def simulate(self, task):
         # The analysis may reuse rules, but temporary rows never become live approvals.
@@ -260,6 +313,7 @@ class Organizer:
                 original.backup(snapshot)
                 snapshot.execute("DELETE FROM downloads")
             simulation.scan(dry=True)
+            self.progress.phase("writing_report")
             with simulation.db() as snapshot, self.db() as actual:
                 actual.execute("DELETE FROM simulation_results WHERE task=?", (task,))
                 actual.executemany("""INSERT INTO simulation_results
@@ -330,28 +384,22 @@ class Organizer:
     def inventory(self):
         observed = set()
         failures = []
-        for folder, dirs, names in os.walk(self.library, followlinks=False, onerror=failures.append):
-            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
-            for name in sorted(names):
-                path = Path(folder, name)
-                if path.suffix.lower() not in self.videos or name.startswith("."):
-                    continue
-                relative = path.relative_to(self.library)
-                try:
-                    with media.regular(self.library, relative) as handle:
-                        marker = json.dumps(media.fingerprint(handle))
-                except (ValueError, OSError):
-                    continue
-                _, group, parsed = triage.media_name(relative)
-                observed.add(str(relative))
-                with self.db() as db:
-                    db.execute("""INSERT INTO inventory(path, fingerprint, title_key, release_group, metadata)
-                                  VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET
-                                  fingerprint=excluded.fingerprint,title_key=excluded.title_key,
-                                  release_group=excluded.release_group,metadata=excluded.metadata
-                                  WHERE excluded.fingerprint != inventory.fingerprint""",
-                               (str(relative), marker, triage.normalized(parsed.get("title") or relative.stem),
-                                group, json.dumps(parsed)))
+        for root, relative in self.walk_files([self.library], "inventory", suffixes=self.videos, onerror=failures.append):
+            try:
+                with media.regular(self.library, relative) as handle:
+                    marker = json.dumps(media.fingerprint(handle))
+            except (ValueError, OSError):
+                continue
+            _, group, parsed = triage.media_name(relative)
+            observed.add(str(relative))
+            with self.db() as db:
+                db.execute("""INSERT INTO inventory(path, fingerprint, title_key, release_group, metadata)
+                              VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET
+                              fingerprint=excluded.fingerprint,title_key=excluded.title_key,
+                              release_group=excluded.release_group,metadata=excluded.metadata
+                              WHERE excluded.fingerprint != inventory.fingerprint""",
+                           (str(relative), marker, triage.normalized(parsed.get("title") or relative.stem),
+                            group, json.dumps(parsed)))
         if not failures:
             with self.db() as db:
                 db.executemany("DELETE FROM inventory WHERE path=?",
@@ -701,6 +749,7 @@ class Organizer:
                       updated=unixepoch(), active=1""", (pattern, json.dumps(decision), identity, priority))
 
     def export(self):
+        self.progress.phase("exporting")
         if self.dry or not self.knowledge:
             raise ValueError("Knowledge export is disabled")
         rows = self.rows("SELECT destination,status,updated FROM files WHERE destination IS NOT NULL AND status IN ('organized','duplicate') ORDER BY destination")

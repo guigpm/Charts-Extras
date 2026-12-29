@@ -12,6 +12,7 @@ import time
 import httpx
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
@@ -163,6 +164,8 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             raise HTTPException(409, "TESTE ativo. O modo operacional está bloqueado.")
         return state
 
+    app.mount("/assets", StaticFiles(directory=UI.with_name("assets")), name="assets")
+
     @app.get("/health")
     def health():
         return {"status": "ok"}
@@ -193,6 +196,10 @@ def create_app(organizer=None, credentials=None, start_worker=True):
     @app.get("/api/animes")
     def library(state: Organizer = Depends(auth)):
         return state.rows("SELECT id,destination,bytes,status,updated,evidence FROM files WHERE destination IS NOT NULL ORDER BY destination LIMIT 500")
+
+    @app.get("/api/tasks/current")
+    def current_task(state: Organizer = Depends(auth)):
+        return state.progress.snapshot()
 
     @app.get("/api/tasks")
     def tasks(state: Organizer = Depends(auth)):

@@ -97,6 +97,40 @@ class OrganizerTest(unittest.TestCase):
             self.assertEqual(report["items"][0]["status"], "review")
             self.assertEqual(report["items"][0]["destination"], "Anime/Season 01/Anime - S01E01.mkv")
 
+    def test_current_task_api_reports_phase_path_progress_and_estimated_time(self):
+        app = self.organizer(dry=True)
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(app, credentials, False)) as client:
+            app.progress.start({"id": 12, "kind": "scan", "dry": 1})
+            app.progress.phase("scanning", 10)
+            app.progress.update(path="/downloads/sample/Anime S01E04.mkv", done=4)
+            response = client.get("/api/tasks/current", auth=credentials)
+            self.assertEqual(response.status_code, 200)
+            current = response.json()
+            self.assertEqual((current["id"], current["percent"], current["phase"]), (12, 40, "scanning"))
+            self.assertEqual(current["path"], "/downloads/sample/Anime S01E04.mkv")
+            self.assertIsInstance(current["eta_seconds"], int)
+            self.assertEqual(client.get("/api/tasks/current").status_code, 401)
+            self.assertEqual(client.get("/assets/bootstrap.min.css").status_code, 200)
+
+    def test_simulation_publishes_live_progress_without_writing_its_snapshot_to_library(self):
+        app = self.organizer(dry=True)
+        task = app.enqueue("scan")
+        snapshots = []
+
+        def inspect(*args, **kwargs):
+            snapshots.append(app.progress.snapshot())
+            return [{"type": "internal", "confirmed": True}]
+
+        with patch("anime_organizer.media.inspect", side_effect=inspect):
+            app.step()
+        self.assertEqual(snapshots[0]["id"], task)
+        self.assertEqual(snapshots[0]["phase"], "scanning")
+        self.assertTrue(snapshots[0]["path"].endswith(self.original.name))
+        self.assertEqual(snapshots[0]["total"], 1)
+        self.assertEqual(app.progress.snapshot()["status"], "done")
+        self.assertFalse(list(self.library.iterdir()))
+
     def test_refuses_destination_symlink_and_conflicting_file(self):
         app = self.organizer(dry=False)
         app.scan()
