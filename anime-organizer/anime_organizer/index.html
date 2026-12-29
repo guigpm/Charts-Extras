@@ -37,6 +37,7 @@ small,p{overflow-wrap:anywhere}
 <button id="simulation-more" hidden>Ver mais resultados</button>
 </section>
 <section data-test-hidden><h2>Central de Resolução</h2><div id="approvals"></div></section>
+<section><h2>Fontes de metadados</h2><div id="metadata-settings"></div></section>
 <section><h2>Inclusões e exclusões</h2><div id="content-decisions"></div></section>
 <section><h2>Triagem dos downloads</h2><div id="downloads"></div></section>
 <section><h2>Inventário da biblioteca</h2><div id="inventory"></div></section>
@@ -70,6 +71,81 @@ function field(form, label, name, value, type='text') {
 const contentLabels = {unknown:'Deixar para revisão', anime_episode:'Incluir episódio de anime',
   anime_movie:'Incluir filme de anime', anime_special:'Incluir especial de anime',
   non_anime_movie:'Excluir filme que não é anime', non_anime_series:'Excluir série que não é anime'};
+async function loadMetadata() {
+  const {priority, providers} = await api('/api/metadata/settings');
+  const container = byId('metadata-settings');
+  function render() {
+    container.replaceChildren();
+    for (const [group,label] of [['series','Séries'],['movies','Filmes']]) {
+      const panel = element('article','',container);
+      element('h3',label,panel);
+      const order = priority[group];
+      const list = element('ol','',panel);
+      for (const key of [...order, ...Object.keys(providers).filter(key => !order.includes(key))]) {
+        const item = element('li','',list);
+        const provider = providers[key];
+        const index = order.indexOf(key);
+        const check = field(item, provider.label, key, '', 'checkbox');
+        check.checked = index >= 0;
+        if (!provider.available) element('small',' · requer credencial',item);
+        check.onchange = () => {
+          priority[group] = check.checked ? [...order,key] : order.filter(entry => entry !== key);
+          render();
+        };
+        for (const [change,text] of [[-1,'Subir'],[1,'Descer']]) {
+          const move = element('button',text,item);
+          const target = index + change;
+          move.disabled = index < 0 || target < 0 || target >= order.length;
+          move.onclick = () => {
+            [order[index],order[target]] = [order[target],order[index]];
+            render();
+          };
+        }
+      }
+    }
+    if (providers.tmdb.available) {
+      element('small','Este produto usa a API do TMDB. O TMDB não endossa nem certifica este produto.',container);
+    }
+    const save = element('button','Salvar prioridade',container);
+    save.onclick = async () => {
+      try {
+        await api('/api/metadata/settings',priority);
+        byId('notice').textContent = 'Prioridade de metadados salva.';
+      } catch(error) { byId('notice').textContent = error.message; }
+    };
+  }
+  render();
+}
+function metadataLookup(row, parent) {
+  const options = element('div','',parent);
+  const group = element('select','',element('label','Buscar como',options));
+  element('option','Série',group).value = 'series';
+  element('option','Filme',group).value = 'movies';
+  if (row.category?.endsWith('_movie')) group.value = 'movies';
+  const search = field(options,'Título para pesquisa (opcional)','metadata_title','');
+  const button = element('button','Consultar fontes',options);
+  button.type = 'button';
+  const result = element('div','',options);
+  button.onclick = async () => {
+    button.disabled = true;
+    result.textContent = 'Consultando fontes…';
+    try {
+      const data = await api('/api/metadata/lookup',{
+        source:row.source,path:row.path,group:group.value,title:search.value || null
+      });
+      result.replaceChildren();
+      if (!data.matches.length) element('p','Nenhum título exato encontrado. Revise a classificação.',result);
+      for (const item of data.matches) {
+        const source = {anidb:'AniDB',anilist:'AniList',tmdb:'TMDB'}[item.provider];
+        element('p',[source, item.title, item.format, item.year, 'ID '+item.id].filter(Boolean).join(' · '),result);
+      }
+      for (const item of data.attempts.filter(row => row.status === 'unavailable')) {
+        element('small',item.provider+' indisponível',result);
+      }
+    } catch(error) { result.textContent = error.message; }
+    finally { button.disabled = false; }
+  };
+}
 function contentControls(row, parent) {
   if (!/\.(mkv|mp4|webm|avi|mov|m4v|ts)$/i.test(row.path) || ['game','software','auxiliary','archive'].includes(row.category)) return;
   const select = element('select','',element('label','Classificação',parent));
@@ -78,6 +154,7 @@ function contentControls(row, parent) {
   const save = element('button','Salvar classificação',parent);
   save.type = 'button';
   save.onclick = () => act('/api/content-decisions',{source:row.source,path:row.path,category:select.value});
+  metadataLookup(row,parent);
 }
 async function refresh() {
   const [status, pending, library, tasks, downloads, inventory, rules, decisions] = await Promise.all(
@@ -272,6 +349,7 @@ async function act(path, body={}) {
 }
 document.querySelectorAll('[data-op]').forEach(button => button.onclick = () => act(button.dataset.op));
 byId('refresh').onclick = () => Promise.all([refresh(),loadSimulation()]).catch(error => byId('notice').textContent = error.message);
+loadMetadata().catch(error => byId('notice').textContent = error.message);
 byId('refresh').click();
 </script>
 </body>

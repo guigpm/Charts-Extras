@@ -19,6 +19,8 @@ from pydantic import BaseModel, Field
 from .organizer import Organizer
 from .media import safe_component
 from .torrents import TorrentInventory
+from .metadata import MetadataSources
+from .triage import media_name
 
 
 basic = HTTPBasic()
@@ -55,6 +57,18 @@ class ContentDecision(BaseModel):
     path: str = Field(max_length=4096)
     category: Literal["unknown", "anime_episode", "anime_movie", "anime_special",
                       "non_anime_movie", "non_anime_series"]
+
+
+class MetadataPriority(BaseModel):
+    series: list[Literal["anidb", "anilist", "tmdb"]] = Field(max_length=3)
+    movies: list[Literal["anidb", "anilist", "tmdb"]] = Field(max_length=3)
+
+
+class MetadataLookup(BaseModel):
+    source: str = Field(max_length=512)
+    path: str = Field(max_length=4096)
+    group: Literal["series", "movies"]
+    title: str | None = Field(default=None, max_length=180)
 
 
 class RuleUpdate(BaseModel):
@@ -101,6 +115,9 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             temporary=os.getenv("TEMPORARY_PATH", "/tmp"), torrents=torrents,
         )
         app.state.organizer = state
+        with state.db() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        app.state.metadata = MetadataSources(os.getenv("TMDB_TOKEN", ""))
         interval = int(os.getenv("SCAN_INTERVAL", "0"))
         export_interval = int(os.getenv("EXPORT_INTERVAL", "300"))
         stop = Event()
@@ -190,6 +207,39 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         return state.rows("""SELECT source,path,category,reason,evidence FROM downloads
                              WHERE ?='' OR category=? ORDER BY updated DESC,path LIMIT 100 OFFSET ?""",
                           (category, category, max(0, offset)))
+
+    def metadata_priority(state):
+        rows = state.rows("SELECT value FROM settings WHERE name='metadata_priority'")
+        return json.loads(rows[0]["value"]) if rows else {"series": [], "movies": []}
+
+    @app.get("/api/metadata/settings")
+    def get_metadata_settings(request: Request, state: Organizer = Depends(auth)):
+        return {"priority": metadata_priority(state), "providers": request.app.state.metadata.available()}
+
+    @app.post("/api/metadata/settings")
+    def save_metadata_settings(settings: MetadataPriority, state: Organizer = Depends(auth)):
+        priority = settings.model_dump()
+        if any(len(names) != len(set(names)) for names in priority.values()):
+            raise HTTPException(400, "Each metadata source can appear only once per group")
+        with state.db() as db:
+            db.execute("""INSERT INTO settings(name,value) VALUES ('metadata_priority',?)
+                          ON CONFLICT(name) DO UPDATE SET value=excluded.value""", (json.dumps(priority),))
+        return {"priority": priority}
+
+    @app.post("/api/metadata/lookup")
+    def lookup_metadata(lookup: MetadataLookup, request: Request, state: Organizer = Depends(auth)):
+        known = state.rows("""SELECT 1 FROM downloads WHERE source=? AND path=?
+                              UNION SELECT 1 FROM simulation_results WHERE source=? AND path=?""",
+                           (lookup.source, lookup.path, lookup.source, lookup.path))
+        path = Path(lookup.path.rsplit(" :: ", 1)[-1])
+        if not known or path.suffix.lower() not in state.videos:
+            raise HTTPException(404, "Select a video from the analysis results")
+        name, _, parsed = media_name(path)
+        title = (lookup.title or parsed.get("title") or name).strip()[:180]
+        priority = metadata_priority(state)[lookup.group]
+        if not priority:
+            raise HTTPException(409, "Enable at least one metadata source for this group")
+        return {"title": title, **request.app.state.metadata.find(title, lookup.group, priority)}
 
     @app.get("/api/content-decisions")
     def content_decisions(state: Organizer = Depends(auth)):
