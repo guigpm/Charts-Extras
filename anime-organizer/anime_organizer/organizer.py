@@ -207,7 +207,7 @@ class Organizer:
                           "packed": "TEXT"},
                 "history": {"detail": "TEXT"},
                 "inventory": {"sha256": "TEXT"},
-                "file_analysis": {"saved_ns": "INTEGER NOT NULL DEFAULT 0"},
+                "file_analysis": {"saved_ns": "INTEGER NOT NULL DEFAULT 0", "sample_sha256": "TEXT NOT NULL DEFAULT ''"},
                 "tasks": {"finished": "INTEGER", "resumes": "INTEGER NOT NULL DEFAULT 0"},
                 "rules": {"active": "INTEGER NOT NULL DEFAULT 1", "origin": "INTEGER", "created": "INTEGER",
                           "applied": "INTEGER NOT NULL DEFAULT 0", "priority": "INTEGER NOT NULL DEFAULT 0"},
@@ -283,19 +283,27 @@ class Organizer:
         return self.deferred_root / key
 
     def save_analysis(self, entry, *, attempts=WRITE_ATTEMPTS):
+        entry = {"sample_sha256": "", **entry}
         self.write_statement("""INSERT INTO file_analysis
-                             (source,path,fingerprint,inputs,sha256,evidence,tested,analyzed,saved_ns)
-                             VALUES (:source,:path,:fingerprint,:inputs,:sha256,:evidence,:tested,
+                             (source,path,fingerprint,inputs,sha256,sample_sha256,evidence,tested,analyzed,saved_ns)
+                             VALUES (:source,:path,:fingerprint,:inputs,:sha256,:sample_sha256,:evidence,:tested,
                                      :saved_ns / 1000000000,:saved_ns)
                              ON CONFLICT(source,path) DO UPDATE SET
-                             fingerprint=excluded.fingerprint,inputs=excluded.inputs,sha256=excluded.sha256,
+                             fingerprint=excluded.fingerprint,inputs=excluded.inputs,
+                             sha256=CASE WHEN excluded.sha256='' AND excluded.fingerprint=file_analysis.fingerprint
+                                         THEN file_analysis.sha256 ELSE excluded.sha256 END,
+                             sample_sha256=excluded.sample_sha256,
                              evidence=excluded.evidence,tested=excluded.tested,analyzed=excluded.analyzed,
                              saved_ns=excluded.saved_ns WHERE excluded.saved_ns > file_analysis.saved_ns""",
                              entry, database=self.analysis_database, attempts=attempts)
 
+    @staticmethod
+    def deferred_filename(entry):
+        return (entry["sha256"] or "sample-" + entry["sample_sha256"]) + ".json"
+
     def defer_analysis(self, entry):
         directory = self.deferred_directory(entry["source"], entry["path"])
-        filename = entry["sha256"] + ".json"
+        filename = self.deferred_filename(entry)
         payload = json.dumps(entry).encode()
         media.publish(self.deferred_root.parent, (self.deferred_root.name, directory.name, filename),
                       lambda handle: handle.write(payload), replace=True)
@@ -307,7 +315,7 @@ class Organizer:
         except sqlite3.OperationalError as error:
             if not sqlite_busy(error):
                 raise
-            LOG.warning("SQLite ocupado. Resultado de análise adiado: %s", entry["sha256"])
+            LOG.warning("SQLite ocupado. Resultado de análise adiado: %s", self.deferred_filename(entry))
             return
         self.remove_deferred(item)
 
@@ -325,7 +333,7 @@ class Organizer:
                 with media.regular(self.deferred_root.parent, path) as handle:
                     entry = json.load(handle)
                 if (item.parent != self.deferred_directory(entry["source"], entry["path"])
-                        or item.name != entry["sha256"] + ".json"):
+                        or item.name != self.deferred_filename(entry)):
                     raise ValueError("Invalid pending analysis identity")
             except (OSError, ValueError, TypeError, KeyError):
                 LOG.warning("Não foi possível ler um resultado de análise pendente.")
@@ -798,18 +806,12 @@ class Organizer:
         if reason != "archive_members_reviewed":
             self.block_pending(root, path)
 
-    def library_match(self, source_handle, fingerprint, digest):
+    def library_match(self, source_handle, fingerprint, digest, sample_digest):
         with self.db(self.analysis_database) as db:
             candidates = db.execute("""SELECT path,fingerprint,sha256 FROM inventory WHERE
-                                       json_extract(fingerprint,'$[2]')=? AND (sha256=? OR sha256 IS NULL)
-                                       ORDER BY sha256 IS NULL,path""", (fingerprint[2], digest)).fetchall()
-        source_sample = None
-        sample_size = 64 * 1024
-        sample_offsets = (0, max(sample_size, fingerprint[2] - sample_size))
-
-        def sample(handle):
-            return tuple(os.pread(handle.fileno(), sample_size, offset) for offset in sample_offsets)
-
+                                       json_extract(fingerprint,'$[2]')=?
+                                       AND (?='' OR sha256=? OR sha256 IS NULL)
+                                       ORDER BY sha256 IS NULL,path""", (fingerprint[2], digest, digest)).fetchall()
         for row in candidates:
             try:
                 with media.regular(self.library, Path(row["path"])) as handle:
@@ -817,25 +819,23 @@ class Organizer:
                     if json.dumps(marker) != row["fingerprint"]:
                         continue
                     known = row["sha256"]
-                    if not known:
-                        if marker == fingerprint:
-                            known = digest
-                        else:
-                            if source_sample is None:
-                                source_sample = sample(source_handle)
-                            if sample(handle) != source_sample:
-                                continue
-                            known = media.checksum(handle)
-                        if media.fingerprint(handle) != marker:
+                    if not (known and known == digest):
+                        if media.sample_checksum(handle, marker[2]) != sample_digest:
                             continue
-                        self.background_write(partial(
-                            self.write_statement, "UPDATE inventory SET sha256=? WHERE path=? AND fingerprint=?",
-                            (known, row["path"], row["fingerprint"]), database=self.analysis_database))
+                        if not digest:
+                            digest = media.checksum(source_handle)
+                        if not known:
+                            known = digest if marker == fingerprint else media.checksum(handle)
+                            if media.fingerprint(handle) != marker:
+                                continue
+                            self.background_write(partial(
+                                self.write_statement, "UPDATE inventory SET sha256=? WHERE path=? AND fingerprint=?",
+                                (known, row["path"], row["fingerprint"]), database=self.analysis_database))
                     if known == digest:
-                        return row["path"]
+                        return row["path"], digest
             except (OSError, ValueError):
                 continue
-        return None
+        return None, digest
 
     def analyze(self, handle, source, path, actual, sidecars, dry):
         # Probe inputs can change independently of the video.
@@ -865,12 +865,18 @@ class Organizer:
             latest = max(queued, key=lambda entry: entry["saved_ns"])
             if saved is None or latest["saved_ns"] > saved["saved_ns"]:
                 saved = latest
-        digest = saved["sha256"] if saved else media.checksum(handle)
-        match = self.library_match(handle, actual, digest)
-        if saved and (saved["inputs"] == inputs or (not saved["inputs"] and dry and match and not sidecars)):
-            return json.loads(saved["evidence"]), match
-
-        if dry and match and not sidecars:
+        if isinstance(saved, sqlite3.Row):
+            saved = dict(saved)
+        old_digest = saved["sha256"] if saved else ""
+        old_sample = saved.get("sample_sha256", "") if saved else ""
+        sample_digest = old_sample or media.sample_checksum(handle, actual[2])
+        match, digest = self.library_match(handle, actual, old_digest, sample_digest)
+        reusable = saved and (saved["inputs"] == inputs or (not saved["inputs"] and dry and match and not sidecars))
+        if reusable:
+            if digest == old_digest and sample_digest == old_sample:
+                return json.loads(saved["evidence"]), match
+            inputs, dry, evidence = saved["inputs"], saved["tested"], json.loads(saved["evidence"])
+        elif dry and match and not sidecars:
             # An exact copy needs no subtitle probe to be reported in TESTE.
             inputs, evidence = "", []
         else:
@@ -878,7 +884,8 @@ class Organizer:
         if (not any(entry["type"] == "unreadable" for entry in evidence)
                 and media.fingerprint(handle) == actual and (not inputs or probe_inputs() == inputs)):
             result = dict(source=source, path=str(path), fingerprint=fingerprint, inputs=inputs,
-                          sha256=digest, evidence=json.dumps(evidence), tested=int(dry), saved_ns=time.time_ns())
+                          sha256=digest, sample_sha256=sample_digest, evidence=json.dumps(evidence),
+                          tested=int(dry), saved_ns=time.time_ns())
             if self.writer is not None:
                 try:
                     item = self.defer_analysis(result)
@@ -1158,9 +1165,10 @@ class Organizer:
                         raise ValueError("Source changed since inspection")
                     try:
                         with media.regular(self.library, destination) as current:
-                            duplicated = media.checksum(source) == media.checksum(current)
+                            digest = media.checksum(source)
+                            duplicated = digest == media.checksum(current)
                     except FileNotFoundError:
-                        media.copy(self.library, destination.parts, source, mark, self.verify)
+                        digest = media.copy(self.library, destination.parts, source, mark, self.verify)
                     else:
                         if not duplicated:
                             raise ValueError("Destination conflict. Choose a different title or episode")
@@ -1176,6 +1184,13 @@ class Organizer:
                             with media.regular(self.library, target) as prior:
                                 if media.checksum(source) != media.checksum(prior):
                                     raise ValueError("Subtitle destination conflict")
+            if not packed:
+                db.execute("""INSERT INTO file_analysis
+                              (source,path,fingerprint,inputs,sha256,evidence,tested,saved_ns)
+                              VALUES (?,?,?,'',?,?,0,?)
+                              ON CONFLICT(source,path) DO UPDATE SET sha256=excluded.sha256
+                              WHERE file_analysis.fingerprint=excluded.fingerprint""",
+                           (row["source"], row["path"], row["fingerprint"], digest, row["evidence"], time.time_ns()))
             status = "duplicate" if duplicated else "organized"
             category = {"episode": "anime_episode", "movie": "anime_movie"}.get(kind, "anime_special")
             db.execute("UPDATE files SET status=?,destination=?,classification=?,updated=unixepoch() WHERE id=?",

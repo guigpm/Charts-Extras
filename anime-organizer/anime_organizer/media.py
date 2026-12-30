@@ -63,6 +63,14 @@ def checksum(handle):
     return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+def sample_checksum(handle, size):
+    width = 64 * 1024
+    digest = hashlib.sha256(str(size).encode() + b":")
+    for offset in sorted({0, max(0, (size - width) // 2), max(0, size - width)}):
+        digest.update(os.pread(handle.fileno(), width, offset))
+    return digest.hexdigest()
+
+
 def publish(root, parts, writer, replace=False):
     with directory(root, parts[:-1], create=True) as fd:
         name = safe_component(parts[-1])
@@ -86,20 +94,24 @@ def publish(root, parts, writer, replace=False):
 
 
 def copy(root, parts, source, expected, verify=True, replace=False):
+    digest = hashlib.sha256()
+
     def write(target):
         if shutil.disk_usage(f"/proc/self/fd/{target.fileno()}").free < expected[2]:
             raise OSError(errno.ENOSPC, "Insufficient library space")
-        digest = checksum(source) if verify else None
         source.seek(0)
-        shutil.copyfileobj(source, target, 1024 * 1024)
+        while chunk := source.read(1024 * 1024):
+            target.write(chunk)
+            digest.update(chunk)
         if fingerprint(source) != expected or target.tell() != expected[2]:
             raise ValueError("Source changed during copying")
-        if digest:
+        if verify:
             target.flush()
             with open(f"/proc/self/fd/{target.fileno()}", "rb") as check:
-                if checksum(check) != digest:
+                if checksum(check) != digest.hexdigest():
                     raise ValueError("Copied data failed checksum validation")
     publish(root, parts, write, replace)
+    return digest.hexdigest()
 
 
 SPECIAL = re.compile(r"(?:^|[ ._\-])(ova|oad|special|movie|film|recap|short)(?:[ ._\-]|$)", re.I)

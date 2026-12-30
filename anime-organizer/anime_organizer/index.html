@@ -460,12 +460,14 @@ function analysisLine(row, parent) {
     row.library_match ? 'Já na biblioteca (SHA-256 igual): ' + row.library_match :
       row.destination ? 'Cópia registrada pelo organizador: ' + row.destination : 'Sem cópia idêntica confirmada na biblioteca',
     row.matches > 1 ? row.matches + ' registros com este hash' : ''].filter(Boolean).join(' · '), parent);
-  const hash = element('button', row.sha256, parent);
+  const digest = row.sha256 || row.sample_sha256;
+  if (!digest) return;
+  const hash = element('button', row.sha256 || 'Amostra: ' + digest, parent);
   hash.classList.add('font-monospace', 'text-break', 'mb-2');
-  hash.title = 'Buscar todos os registros com este SHA-256';
+  hash.title = row.sha256 ? 'Buscar por SHA-256 completo' : 'Buscar por hash da amostra. Amostras iguais não confirmam duplicados.';
   hash.onclick = () => {
     const form = byId('analysis-search');
-    form.elements.q.value = row.sha256;
+    form.elements.q.value = digest;
     form.requestSubmit();
   };
 }

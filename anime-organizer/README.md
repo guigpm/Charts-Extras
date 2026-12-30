@@ -174,3 +174,16 @@ relatório e concluir a tarefa.
 Varreduras iniciadas antes dessa versão podem reaproveitar o cache de
 SHA-256, mas precisam construir o primeiro checkpoint. Um SHA-256 novo
 ainda exige leitura integral para confirmar conteúdo idêntico.
+
+## Hash completo sob demanda
+
+A varredura registra caminho, fingerprint e hash de amostra do início,
+meio e fim. O SHA-256 integral é calculado durante a cópia ou quando
+uma amostra igual na biblioteca precisa ser confirmada. Na cópia, o
+hash é atualizado no mesmo fluxo de leitura da origem. Quando a opção
+de verificação está ativa, o app relê a cópia temporária para validá-la.
+
+O painel identifica a amostra separadamente dos SHA-256 integrais.
+**Só duplicados** exibe apenas duplicatas confirmadas por hash integral.
+Análises e hashes completos de versões anteriores continuam válidos
+enquanto o fingerprint do arquivo coincidir.

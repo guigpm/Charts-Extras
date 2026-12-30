@@ -97,9 +97,11 @@ class OrganizerTest(unittest.TestCase):
         with patch("anime_organizer.media.inspect", side_effect=[evidence, KeyboardInterrupt]):
             with self.assertRaises(KeyboardInterrupt):
                 app.step()
-        first = app.rows("SELECT sha256,tested FROM file_analysis")
+        first = app.rows("SELECT sha256,sample_sha256,tested FROM file_analysis")
         self.assertEqual(len(first), 1)
         self.assertEqual(first[0]["tested"], 1)
+        self.assertEqual(first[0]["sha256"], "")
+        self.assertEqual(len(first[0]["sample_sha256"]), 64)
 
         resumed = self.organizer(dry=False)
         with patch("anime_organizer.media.inspect", return_value=evidence) as probe:
@@ -112,7 +114,12 @@ class OrganizerTest(unittest.TestCase):
             probe.assert_not_called()
             digest.assert_not_called()
         self.assertEqual(len(resumed.rows("SELECT * FROM files")), 2)
-        resumed.approve(1, self.decision)
+        with patch.object(media, "checksum", wraps=media.checksum) as checksum:
+            resumed.approve(1, self.decision)
+            self.assertEqual(checksum.call_count, 1)  # Readback of the destination only.
+        resumed.scan()
+        full_digest = resumed.rows("SELECT sha256 FROM file_analysis WHERE path=?", (self.original.name,))[0]["sha256"]
+        self.assertRegex(full_digest, r"^[a-f0-9]{64}$")
         credentials = ("admin", "test-only-credential")
         with resumed.db() as db:
             db.execute("INSERT INTO tasks(kind,status,started) VALUES ('inventory','done',1)")
@@ -121,7 +128,7 @@ class OrganizerTest(unittest.TestCase):
             self.assertIsNone(legacy[0]["elapsed_seconds"])
             history = client.get("/api/tasks/history?q=teste", auth=credentials).json()
             self.assertEqual((history[0]["id"], history[0]["status"], history[0]["resumes"]), (task, "done", 1))
-            records = client.get("/api/analysis", params={"duplicates": True, "q": first[0]["sha256"]},
+            records = client.get("/api/analysis", params={"duplicates": True, "q": full_digest},
                                  auth=credentials).json()
             self.assertEqual({row["path"] for row in records}, {self.original.name, other.name})
             self.assertTrue(all(row["matches"] == 2 and row["origin"] == "Origem 1" for row in records))
@@ -132,6 +139,23 @@ class OrganizerTest(unittest.TestCase):
             resumed.scan()
             probe.assert_called_once()
         self.assertEqual(len(resumed.rows("SELECT DISTINCT sha256 FROM file_analysis")), 2)
+
+    def test_scan_avoids_full_hash_without_candidate_and_checks_sample_collisions(self):
+        app = self.organizer(dry=False)
+        self.original.write_bytes(b"x" * (512 * 1024))
+        with patch.object(media, "checksum", side_effect=AssertionError("unexpected full hash")):
+            app.scan()
+        self.assertEqual(app.rows("SELECT sha256 FROM file_analysis"), [{"sha256": ""}])
+        candidate = self.library / "Different video.mkv"
+        different = bytearray(self.original.read_bytes())
+        different[100_000] = ord("y")
+        candidate.write_bytes(different)
+        with patch.object(media, "checksum", wraps=media.checksum) as checksum:
+            app.scan()
+            self.assertEqual(checksum.call_count, 2)
+        with TestClient(create_app(app, ("admin", "test-only-credential"), False)) as client:
+            response = client.get("/api/analysis", auth=("admin", "test-only-credential"))
+            self.assertIsNone(response.json()[0]["library_match"])
 
     def test_test_checkpoint_resumes_without_rewalking_inventory_or_reprocessing_files(self):
         app = self.organizer()
@@ -306,7 +330,7 @@ class OrganizerTest(unittest.TestCase):
             self.assertIsInstance(failure.exception.__cause__, OSError)
         queued = list(app.deferred_root.glob("*/*.json"))
         with self.original.open("rb") as video:
-            self.assertEqual(queued[0].stem, media.checksum(video))
+            self.assertEqual(queued[0].stem, "sample-" + media.sample_checksum(video, self.original.stat().st_size))
 
         app = self.organizer()
         with media.regular(self.source, Path(self.original.name)) as video:
@@ -318,8 +342,8 @@ class OrganizerTest(unittest.TestCase):
         self.assertEqual(result, evidence)
         app.replay_deferred_analysis()
         self.assertFalse(queued[0].exists())
-        self.assertEqual(app.rows("SELECT sha256,tested FROM file_analysis"),
-                         [{"sha256": queued[0].stem, "tested": 1}])
+        self.assertEqual(app.rows("SELECT sha256,sample_sha256,tested FROM file_analysis"),
+                         [{"sha256": "", "sample_sha256": queued[0].stem.removeprefix("sample-"), "tested": 1}])
 
     def test_analyses_keep_running_while_single_writer_is_stalled(self):
         app = self.organizer()
