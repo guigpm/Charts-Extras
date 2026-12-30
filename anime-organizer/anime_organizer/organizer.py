@@ -491,6 +491,24 @@ class Organizer:
         rows = self.rows("SELECT category FROM content_decisions WHERE source=? AND path=?", (str(source), str(path)))
         return rows[0]["category"] if rows else None
 
+    def ignored_directories(self):
+        with self.db(self.analysis_database) as db:
+            row = db.execute("SELECT value FROM settings WHERE name='ignored_directories'").fetchone()
+        return json.loads(row["value"]) if row else []
+
+    def set_ignored_directories(self, directories):
+        names = {}
+        for value in directories:
+            name = value.strip()
+            if name:
+                media.safe_component(name)
+                names.setdefault(name.casefold(), name)
+        result = list(names.values())
+        self.write_statement("""INSERT INTO settings(name,value) VALUES ('ignored_directories',?)
+                             ON CONFLICT(name) DO UPDATE SET value=excluded.value""",
+                             (json.dumps(result, ensure_ascii=False),))
+        return result
+
     def test_match_confirmation(self):
         values = self.rows("SELECT value FROM settings WHERE name='test_match_confirmation'")
         return bool(values and values[0]["value"] == "true")
@@ -545,7 +563,8 @@ class Organizer:
         self.progress.phase("torrent_status")
         torrents = self.torrents.fetch() if self.torrents else None
         prepare = partial(self.prepare_scan_file, dry=dry or self.dry, torrents=torrents)
-        files = self.enumerate_files(self.sources, "count_sources")
+        files = self.enumerate_files(self.sources, "count_sources",
+                                     ignored_dirs={name.casefold() for name in self.ignored_directories()})
         checkpoints = {}
         reused = 0
         total = len(files)
@@ -626,13 +645,13 @@ class Organizer:
             reason = "archive_not_extracted_in_test"
         return partial(self.record, root, relative, category, reason, context)
 
-    def enumerate_files(self, roots, counting_phase, *, suffixes=None, onerror=None):
+    def enumerate_files(self, roots, counting_phase, *, suffixes=None, onerror=None, ignored_dirs=frozenset()):
         self.progress.phase(counting_phase)
         files = []
         for root in roots:
             for folder, dirs, names in os.walk(root, followlinks=False, onerror=onerror):
                 self.progress.update(path=str(Path(folder).relative_to(root)))
-                dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.casefold() not in ignored_dirs)
                 for name in sorted(names):
                     path = Path(folder, name)
                     if name.startswith(".") or path.is_symlink() or (suffixes and path.suffix.lower() not in suffixes):

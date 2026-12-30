@@ -67,6 +67,10 @@ class TestModeSettings(BaseModel):
     enabled: bool = Field(strict=True)
 
 
+class IgnoredDirectoriesSettings(BaseModel):
+    directories: list[str] = Field(max_length=200)
+
+
 class TestMatchSettings(BaseModel):
     enabled: bool = Field(strict=True)
 
@@ -245,6 +249,17 @@ def create_app(organizer=None, credentials=None, start_worker=True):
     def save_scan_settings(settings: ScanSettings, state: Organizer = Depends(auth)):
         state.set_scan_workers(settings.workers)
         return {"workers": settings.workers}
+
+    @app.get("/api/scan/ignored-directories")
+    def ignored_directories(state: Organizer = Depends(auth)):
+        return {"directories": state.ignored_directories()}
+
+    @app.post("/api/scan/ignored-directories")
+    def save_ignored_directories(settings: IgnoredDirectoriesSettings, state: Organizer = Depends(auth)):
+        try:
+            return {"directories": state.set_ignored_directories(settings.directories)}
+        except ValueError as error:
+            raise HTTPException(422, "Informe somente nomes de pasta, um por linha, sem caminhos.") from error
 
     @app.get("/api/scan/test-match-confirmation")
     def test_match_confirmation(state: Organizer = Depends(auth)):

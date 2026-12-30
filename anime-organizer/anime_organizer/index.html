@@ -106,6 +106,15 @@
             <div class="col-auto"><button class="btn btn-outline-secondary" id="save-scan-workers" disabled>Salvar</button></div>
           </form>
           <p class="text-body-secondary mt-2 mb-0" id="scan-settings-feedback" role="status">Aplica-se na próxima varredura.</p>
+          <form id="ignored-directories-settings" class="mt-4">
+            <label class="form-label" for="ignored-directories">Pastas a ignorar nas origens</label>
+            <textarea class="form-control" id="ignored-directories" rows="4" placeholder="incomplete&#10;temp-downloads" aria-describedby="ignored-directories-help" disabled></textarea>
+            <div class="form-text" id="ignored-directories-help">Um nome por linha. Vale em qualquer nível das origens e inclui as subpastas.</div>
+            <div class="d-flex flex-wrap align-items-center gap-2 mt-2">
+              <button class="btn btn-outline-secondary" id="save-ignored-directories" disabled>Salvar pastas ignoradas</button>
+              <span id="ignored-directories-feedback" class="text-body-secondary" role="status"></span>
+            </div>
+          </form>
         </section>
         <section class="panel"><h2>Fontes de metadados</h2><div id="metadata-settings"></div></section>
         <section class="panel" data-test-hidden><h2>Regras aprendidas</h2><div id="rules"></div></section>
@@ -592,6 +601,29 @@ matchInput.onchange = async () => {
     matchFeedback.textContent = error.message;
   } finally {
     matchInput.disabled = false;
+  }
+};
+const ignoredInput = byId('ignored-directories');
+const ignoredButton = byId('save-ignored-directories');
+const ignoredFeedback = byId('ignored-directories-feedback');
+const ignoredURL = '/api/scan/ignored-directories';
+api(ignoredURL).then(({directories}) => {
+  ignoredInput.value = directories.join('\n');
+  ignoredInput.disabled = ignoredButton.disabled = false;
+}).catch(error => { ignoredFeedback.textContent = error.message; });
+byId('ignored-directories-settings').onsubmit = async event => {
+  event.preventDefault();
+  ignoredInput.disabled = ignoredButton.disabled = true;
+  try {
+    const {directories} = await api(ignoredURL, {
+      directories: ignoredInput.value.split(/\r?\n/).map(name => name.trim()).filter(Boolean)
+    });
+    ignoredInput.value = directories.join('\n');
+    ignoredFeedback.textContent = 'Salvo. Aplica-se na próxima varredura ou retomada.';
+  } catch (error) {
+    ignoredFeedback.textContent = error.message;
+  } finally {
+    ignoredInput.disabled = ignoredButton.disabled = false;
   }
 };
 const workerInput = byId('scan-workers');

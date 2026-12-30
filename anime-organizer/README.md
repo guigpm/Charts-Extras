@@ -196,3 +196,9 @@ SHA-256 completo em TESTE** para habilitar a leitura integral na
 próxima execução ou nos itens pendentes de uma retomada. Candidatos por
 amostra ficam em revisão. A execução operacional mantém a checagem
 integral para confirmar candidatos.
+
+Em **Configuração → Varredura → Pastas a ignorar nas origens**, liste
+um nome de pasta por linha. A comparação usa o nome inteiro e ignora
+maiúsculas e minúsculas. A exclusão vale em qualquer nível das origens,
+inclui as subpastas e se aplica à próxima varredura ou retomada.
+A lista vazia desativa as exclusões configuradas.

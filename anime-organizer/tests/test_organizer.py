@@ -223,6 +223,36 @@ class OrganizerTest(unittest.TestCase):
         self.assertEqual(len(restarted.simulation_report()["items"]), 2)
         self.assertEqual(restarted.rows("SELECT * FROM files"), [])
 
+    def test_ignored_source_directories_are_saved_and_pruned_in_both_modes(self):
+        app = self.organizer()
+        for folder in (self.source / "group" / "INCOMPLETE" / "nested",
+                       self.source / "incomplete-other", self.library / "incomplete"):
+            folder.mkdir(parents=True)
+            (folder / "Anime S01E02.mkv").write_bytes(b"media example")
+        credentials = ("admin", "test-only-credential")
+        route = "/api/scan/ignored-directories"
+        with TestClient(create_app(app, credentials, False)) as client:
+            self.assertEqual(client.get(route, auth=credentials).json(), {"directories": []})
+            self.assertEqual(client.post(route, json={"directories": ["incomplete"]}).status_code, 401)
+            self.assertEqual(client.post(route, auth=credentials, json={"directories": ["group/incomplete"]}).status_code, 422)
+            response = client.post(route, auth=credentials, json={"directories": [" incomplete ", "INCOMPLETE", ""]})
+            self.assertEqual(response.json(), {"directories": ["incomplete"]})
+        app = self.organizer()
+        app.enqueue("scan")
+        app.step()
+        expected = {self.original.name, "incomplete-other/Anime S01E02.mkv"}
+        self.assertEqual({row["path"] for row in app.simulation_report()["items"]}, expected)
+        self.assertEqual(app.rows("SELECT path FROM inventory"), [{"path": "incomplete/Anime S01E02.mkv"}])
+        app.set_test_mode(False)
+        app.enqueue("scan")
+        app.step()
+        self.assertEqual({row["path"] for row in app.rows("SELECT path FROM downloads")}, expected)
+        app.set_ignored_directories([])
+        app.enqueue("scan")
+        app.step()
+        self.assertIn("group/INCOMPLETE/nested/Anime S01E02.mkv",
+                      {row["path"] for row in app.rows("SELECT path FROM downloads")})
+
     def test_fast_test_reports_library_candidate_without_full_reads(self):
         app = self.organizer()
         identical = self.library / "Renamed episode.mkv"
