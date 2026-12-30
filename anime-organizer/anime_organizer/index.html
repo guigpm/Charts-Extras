@@ -22,7 +22,7 @@
     <header class="top">
       <div><h1>Painel de organização</h1><div id="status" class="text-body-secondary" role="status"></div></div>
       <div class="d-flex flex-wrap gap-2">
-        <button class="btn btn-outline-secondary" type="button" data-op="/api/tasks/scan" data-operational>Varrer origens</button>
+        <button class="btn btn-outline-secondary" type="button" data-op="/api/tasks/scan" data-operational hidden>Varrer origens</button>
         <button class="btn btn-primary" type="button" data-op="/api/tasks/dry-run">Executar teste</button>
         <button class="btn btn-outline-secondary" type="button" id="refresh">Atualizar</button>
       </div>
@@ -115,8 +115,14 @@ async function api(path, data) {
   const response = await fetch(path, data === undefined ? {} : {
     method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)
   });
-  const value = await response.json();
-  if (!response.ok) throw new Error(typeof value.detail === 'string' ? value.detail : 'Falha na operação');
+  let value;
+  try {
+    value = await response.json();
+  } catch {
+    throw new Error(`Falha em ${path} (HTTP ${response.status}).`);
+  }
+  if (!response.ok) throw new Error(typeof value?.detail === 'string'
+    ? value.detail : `Falha em ${path} (HTTP ${response.status}).`);
   return value;
 }
 function element(tag, text, parent) {
@@ -225,9 +231,7 @@ function contentControls(row, parent) {
   metadataLookup(row,parent);
 }
 async function refresh() {
-  const [status, pending, library, tasks, downloads, inventory, rules, decisions] = await Promise.all(
-    ['/api/status','/api/approvals','/api/animes','/api/tasks','/api/downloads','/api/inventory','/api/rules','/api/content-decisions'].map(path => api(path))
-  );
+  const status = await api('/api/status');
   const toggle = byId('toggle-test-mode');
   toggle.dataset.enabled = String(status.dry_run);
   toggle.textContent = status.dry_run ? 'Desativar TESTE' : 'Ativar TESTE';
@@ -236,6 +240,14 @@ async function refresh() {
   document.querySelectorAll('[data-operational],[data-test-hidden]').forEach(node => node.hidden = status.dry_run);
   byId('status').textContent = (status.dry_run ? 'TESTE ativo · sem cópias'  : 'Gravação habilitada') + (counts ? ' · ' + counts : '');
   byId('sync').hidden = !status.rag;
+  const sections = [
+    ['approvals','/api/approvals'], ['library','/api/animes'], ['tasks','/api/tasks'],
+    ['downloads','/api/downloads'], ['inventory','/api/inventory'], ['rules','/api/rules'],
+    ['content-decisions','/api/content-decisions']
+  ];
+  const results = await Promise.allSettled(sections.map(([,path]) => api(path)));
+  const [pending, library, tasks, downloads, inventory, rules, decisions] =
+    results.map(result => result.status === 'fulfilled' ? result.value : []);
   for (const id of ['approvals','library','tasks','downloads','inventory','rules','content-decisions']) byId(id).replaceChildren();
   for (const row of (status.dry_run ? [] : pending)) {
     const card = element('article', '', byId('approvals'));
@@ -373,6 +385,11 @@ async function refresh() {
   }
   for (const row of library) element('p',row.destination,byId('library'));
   for (const task of tasks.filter(row => ['queued','running'].includes(row.status))) element('p','#'+task.id+' · '+(jobKinds[task.kind] || task.kind)+' · '+(jobStates[task.status] || task.status),byId('tasks'));
+  results.forEach((result, index) => {
+    if (result.status === 'rejected') {
+      element('p', result.reason.message, byId(sections[index][0])).className = 'text-body-secondary';
+    }
+  });
 }
 let simulationOffset = 0;
 let simulationTask = null;

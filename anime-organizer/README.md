@@ -125,3 +125,8 @@ A escolha fica em SQLite e prevalece sobre o valor inicial do chart.
 Use um chart compatível com controle pelo site para montar biblioteca e
 exportação com permissão de gravação no pod. O app bloqueia gravações
 nesses destinos durante TESTE. As origens seguem somente leitura.
+
+Falhas HTTP de inventário, triagem e outras listas aparecem na seção
+afetada, com a rota e o status quando o servidor não envia JSON.
+O estado do modo TESTE é carregado separadamente. Consulte o traceback
+do pod para identificar a causa de um HTTP 500.
