@@ -187,3 +187,12 @@ O painel identifica a amostra separadamente dos SHA-256 integrais.
 **Só duplicados** exibe apenas duplicatas confirmadas por hash integral.
 Análises e hashes completos de versões anteriores continuam válidos
 enquanto o fingerprint do arquivo coincidir.
+
+O TESTE rápido marca candidatos da biblioteca por tamanho e amostra,
+sem ler os vídeos inteiros para confirmar duplicatas. SHA-256 completos
+já registrados continuam disponíveis para confirmação imediata. Em
+**Configuração → Varredura**, marque **Confirmar candidatos por
+SHA-256 completo em TESTE** para habilitar a leitura integral na
+próxima execução ou nos itens pendentes de uma retomada. Candidatos por
+amostra ficam em revisão. A execução operacional mantém a checagem
+integral para confirmar candidatos.

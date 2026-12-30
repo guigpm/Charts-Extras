@@ -223,8 +223,39 @@ class OrganizerTest(unittest.TestCase):
         self.assertEqual(len(restarted.simulation_report()["items"]), 2)
         self.assertEqual(restarted.rows("SELECT * FROM files"), [])
 
+    def test_fast_test_reports_library_candidate_without_full_reads(self):
+        app = self.organizer()
+        identical = self.library / "Renamed episode.mkv"
+        identical.write_bytes(self.original.read_bytes())
+        app.enqueue("scan")
+        with patch.object(media, "checksum", side_effect=AssertionError("TESTE must avoid full hash")), \
+             patch.object(media, "inspect", side_effect=AssertionError("candidate already known")):
+            app.step()
+        report = app.simulation_report()["items"][0]
+        self.assertEqual((report["status"], report["reason"], report["destination"]),
+                         ("review", "candidate_in_library", identical.name))
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(app, credentials, False)) as client:
+            rows = client.get("/api/analysis", auth=credentials).json()
+            self.assertEqual(rows[0]["library_candidate"], identical.name)
+            self.assertIsNone(rows[0]["library_match"])
+            self.assertIsNone(rows[0]["sha256"])
+            url = "/api/scan/test-match-confirmation"
+            self.assertEqual(client.get(url, auth=credentials).json(), {"enabled": False})
+            self.assertEqual(client.post(url, auth=credentials, json={"enabled": True}).json(), {"enabled": True})
+        self.assertTrue(self.organizer().test_match_confirmation())
+        app.enqueue("scan")
+        app.step()
+        self.assertEqual(app.simulation_report()["items"][0]["reason"], "already_in_library")
+        app.set_test_match_confirmation(False)
+        with patch.object(media, "checksum", side_effect=AssertionError("reuse known full digests")):
+            app.enqueue("scan")
+            app.step()
+        self.assertEqual(app.simulation_report()["items"][0]["reason"], "already_in_library")
+
     def test_manual_library_copy_is_verified_in_test_without_a_probe(self):
         app = self.organizer()
+        app.set_test_match_confirmation(True)
         existing = self.library / "Renamed episode.mkv"
         existing.write_bytes(self.original.read_bytes())
         different = self.library / "Different episode.mkv"

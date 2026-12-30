@@ -67,6 +67,10 @@ class TestModeSettings(BaseModel):
     enabled: bool = Field(strict=True)
 
 
+class TestMatchSettings(BaseModel):
+    enabled: bool = Field(strict=True)
+
+
 class ScanSettings(BaseModel):
     workers: int = Field(strict=True, ge=1, le=MAX_SCAN_WORKERS)
 
@@ -242,6 +246,15 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         state.set_scan_workers(settings.workers)
         return {"workers": settings.workers}
 
+    @app.get("/api/scan/test-match-confirmation")
+    def test_match_confirmation(state: Organizer = Depends(auth)):
+        return {"enabled": state.test_match_confirmation()}
+
+    @app.post("/api/scan/test-match-confirmation")
+    def set_test_match_confirmation(settings: TestMatchSettings, state: Organizer = Depends(auth)):
+        state.set_test_match_confirmation(settings.enabled)
+        return {"enabled": settings.enabled}
+
     @app.get("/api/tasks/current")
     def current_task(state: Organizer = Depends(auth)):
         return state.progress.snapshot()
@@ -272,11 +285,11 @@ def create_app(organizer=None, credentials=None, start_worker=True):
                              AS library_match
                              FROM file_analysis a LEFT JOIN files f ON f.source=a.source AND f.path=a.path
                              AND f.fingerprint=a.fingerprint)
-                             SELECT a.source, a.path, NULLIF(a.sha256,'') AS sha256, a.sample_sha256, a.tested, a.analyzed, a.destination, a.library_match,
+                             SELECT a.source, a.path, NULLIF(a.sha256,'') AS sha256, a.sample_sha256, a.tested, a.analyzed, a.destination, a.library_match, a.library_candidate,
                              (SELECT count(*) FROM file_analysis WHERE a.sha256!='' AND sha256=a.sha256) AS matches
                              FROM analyzed a
                              WHERE (?='' OR instr(lower(a.path || ' ' || a.sha256 || ' ' || a.sample_sha256 || ' ' ||
-                             coalesce(a.destination,'') || ' ' || coalesce(a.library_match,'')),lower(?)) > 0)
+                             coalesce(a.destination,'') || ' ' || coalesce(a.library_match,'') || ' ' || coalesce(a.library_candidate,'')),lower(?)) > 0)
                              AND (NOT ? OR EXISTS(SELECT 1 FROM file_analysis b WHERE a.sha256!='' AND b.sha256=a.sha256
                              AND (b.source!=a.source OR b.path!=a.path)))
                              ORDER BY a.analyzed DESC, a.source, a.path LIMIT 51 OFFSET ?""",
