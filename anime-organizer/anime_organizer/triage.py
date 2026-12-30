@@ -22,6 +22,47 @@ def normalized(text):
     return " ".join(re.findall(r"[^\W_]+", text))
 
 
+def folder_score(title, folder):
+    left, right = normalized(title), normalized(folder)
+    if not left or not right:
+        return 0, ""
+    if left == right:
+        return 1, "exact"
+    # Recognize explicit decorations without collapsing season or sequel numbering.
+    def base(value):
+        value = value.strip()
+        if re.search(r"[([]\s*(?:(?:season|part|cour|temporada|parte|vol(?:ume)?)[ ._-]*|s)\d", value, re.I):
+            return normalized(value)
+        return normalized(re.sub(r"(?:\s*\([^()]+\)|\s*\[[^\[\]]+\]|\s+(?:19|20)\d{2})+$", "", value))
+
+    years = [set(re.findall(r"\b(?:19|20)\d{2}\b", value)) for value in (left, right)]
+    if all(years) and years[0] != years[1]:
+        return 0, ""
+    base_left, base_right = base(title), base(folder)
+    if base_left and base_left == base_right:
+        return 0.98, "qualifier"
+    for full, other in ((folder, left), (title, right)):
+        lead, separator, extra = full.partition(" - ")
+        if (separator and len(other) >= 6 and normalized(lead) == other
+                and not re.search(r"\d|\b(?:season|part|cour|temporada|parte|movie|filme)\b", extra, re.I)):
+            return 0.96, "qualifier"
+    numbers = [re.findall(r"\b\d+\b", value) for value in (left, right)]
+    if numbers[0] != numbers[1] or min(len(left), len(right)) < 6:
+        return 0, ""
+    size = max(len(left), len(right))
+    if 1 - abs(len(left) - len(right)) / size <= 0.9:
+        return 0, ""
+    previous = list(range(len(right) + 1))
+    for index, char in enumerate(left, 1):
+        current = [index]
+        for column, other in enumerate(right, 1):
+            current.append(min(current[-1] + 1, previous[column] + 1,
+                               previous[column - 1] + (char != other)))
+        previous = current
+    score = 1 - previous[-1] / size
+    return (score, "levenshtein") if score > 0.9 else (0, "")
+
+
 def media_name(path):
     stem = QUALITY.sub("", path.stem).strip()
     group = GROUP.match(stem)

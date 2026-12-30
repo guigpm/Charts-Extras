@@ -135,7 +135,8 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             temporary=os.getenv("TEMPORARY_PATH", "/tmp"), torrents=torrents,
         )
         app.state.organizer = state
-        app.state.metadata = MetadataSources(os.getenv("TMDB_TOKEN", ""))
+        app.state.metadata = state.metadata or MetadataSources(os.getenv("TMDB_TOKEN", ""))
+        state.metadata = app.state.metadata
         interval = int(os.getenv("SCAN_INTERVAL", "0"))
         export_interval = int(os.getenv("EXPORT_INTERVAL", "300"))
         stop = Event()

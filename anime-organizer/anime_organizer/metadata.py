@@ -47,7 +47,7 @@ def title_dump(content):
         for title in titles:
             key = normalized(title)
             if key:
-                index[key][aid] = {"id": aid, "title": title, "format": None, "anime": True}
+                index[key][aid] = {"id": aid, "title": title, "aliases": titles, "format": None, "anime": True}
     return index
 
 
@@ -111,7 +111,7 @@ class MetadataSources:
             if group == "series" and item["format"] == "MOVIE":
                 continue
             found.append({"id": str(item["id"]), "title": titles[0], "format": item["format"],
-                          "year": item.get("seasonYear"), "anime": True})
+                          "aliases": aliases, "year": item.get("seasonYear"), "anime": True})
         return found
 
     def tmdb(self, client, title, group):
@@ -131,6 +131,7 @@ class MetadataSources:
                 continue
             year = (item.get(date_field) or "")[:4]
             found.append({"id": str(item["id"]), "title": titles[0], "format": collection.upper(),
+                          "aliases": [name for name in titles if isinstance(name, str)],
                           "year": int(year) if year.isdecimal() else None, "anime": None})
         return found
 

@@ -175,6 +175,10 @@ class Organizer:
         self.initial_dry = dry
         self.simulation = False
         self.confirm_test_matches = False
+        self.metadata = None
+        self.folder_cache = {}
+        self.folder_lock = Lock()
+        self.folder_names = ()
         self.automatic = automatic
         self.verify = checksum
         self.specials_dir = media.safe_component(specials_dir)
@@ -207,6 +211,7 @@ class Organizer:
                 "files": {"classification": "TEXT NOT NULL DEFAULT 'unknown'", "context": "TEXT NOT NULL DEFAULT '{}'",
                           "packed": "TEXT"},
                 "history": {"detail": "TEXT"},
+                "simulation_results": {"folder_matches": "TEXT NOT NULL DEFAULT '[]'"},
                 "inventory": {"sha256": "TEXT"},
                 "file_analysis": {"saved_ns": "INTEGER NOT NULL DEFAULT 0", "sample_sha256": "TEXT NOT NULL DEFAULT ''", "library_candidate": "TEXT"},
                 "tasks": {"finished": "INTEGER", "resumes": "INTEGER NOT NULL DEFAULT 0"},
@@ -567,11 +572,65 @@ class Organizer:
                 db.executemany("DELETE FROM downloads WHERE source=? AND path=?", paths)
         self.run_write(prune)
 
+    def folder_matches(self, path, classification):
+        body, _, parsed = triage.media_name(path)
+        title = parsed.get("title") or body
+        group = "movies" if classification == "anime_movie" or parsed.get("kind") == "movie" else "series"
+        key = (title, group)
+        with self.folder_lock:
+            result = self.folder_cache.get(key)
+            owner = result is None
+            if owner:
+                result = self.folder_cache[key] = Future()
+        if owner:
+            try:
+                result.set_result(self.find_library_folders(title, group))
+            except BaseException as error:
+                result.set_exception(error)
+        return result.result()
+
+    def find_library_folders(self, title, group):
+        def ranked(titles):
+            matches = []
+            for folder in self.folder_names:
+                choices = [(triage.folder_score(alias, folder), alias, provider) for alias, provider in titles]
+                (score, reason), alias, provider = max(choices, key=lambda item: item[0][0])
+                if score:
+                    matches.append(dict(title=folder, similarity=score, method=reason, matched_title=alias,
+                                        provider=provider))
+            return sorted(matches, key=lambda row: (-row["similarity"], row["title"].casefold()))
+
+        titles = [(title, None)]
+        matches = ranked(titles)
+        ambiguous_metadata = False
+        if self.metadata and self.folder_names and (not matches or matches[0]["method"] == "levenshtein"):
+            rows = self.rows("SELECT value FROM settings WHERE name='metadata_priority'")
+            priority = json.loads(rows[0]["value"]).get(group, []) if rows else []
+            if priority:
+                report = self.metadata.find(title, group, priority)
+                identities = {}
+                for item in report["matches"]:
+                    identities.setdefault(item["provider"], set()).add(item["id"])
+                    aliases = dict.fromkeys([item["title"], *item.get("aliases", [])])
+                    titles.extend((alias, item["provider"]) for alias in aliases if isinstance(alias, str))
+                ambiguous_metadata = any(len(ids) > 1 for ids in identities.values())
+                matches = ranked(titles)
+        preferred = None
+        if matches and not ambiguous_metadata:
+            best = matches[0]
+            if len(matches) == 1 or best["similarity"] > matches[1]["similarity"]:
+                preferred = best["title"]
+        return matches[:10], preferred
+
     def scan(self, dry=False, *, refresh_inventory=True, workers=None):
         workers = self.scan_workers() if workers is None else workers
         self.progress.update(workers=workers)
         if refresh_inventory:
             self.inventory()
+        with media.directory(self.library) as fd:
+            self.folder_names = tuple(entry.name for entry in os.scandir(fd) if entry.is_dir(follow_symlinks=False)
+                                      and not entry.name.startswith("."))
+        self.folder_cache = {}
         self.progress.phase("torrent_status")
         torrents = self.torrents.fetch() if self.torrents else None
         prepare = partial(self.prepare_scan_file, dry=dry or self.dry, torrents=torrents)
@@ -712,8 +771,8 @@ class Organizer:
         with simulation.db() as snapshot, self.db() as actual:
             actual.execute("DELETE FROM simulation_results WHERE task=?", (task,))
             actual.executemany("""INSERT INTO simulation_results
-                               (task,source,path,category,status,reason,destination,bytes)
-                               VALUES (?,?,?,?,?,?,?,?)""",
+                               (task,source,path,category,status,reason,destination,bytes,folder_matches)
+                               VALUES (?,?,?,?,?,?,?,?,?)""",
                                simulation.predictions(task, snapshot))
             actual.execute("""DELETE FROM simulation_results WHERE task NOT IN
                               (SELECT id FROM tasks WHERE kind='scan' AND dry=1
@@ -763,7 +822,8 @@ class Organizer:
                     status, reason = "review", "planned_destination_collision"
                 else:
                     claimed.add(destination)
-            yield task, row["source"], row["path"], row["category"], status, reason, destination, row["bytes"] or 0
+            matches = json.loads(row["context"] or "{}").get("folder_matches", []) if row["status"] == "pending" else []
+            yield task, row["source"], row["path"], row["category"], status, reason, destination, row["bytes"] or 0, json.dumps(matches)
 
     def simulation_report(self, offset=0):
         with self.db() as db:
@@ -773,11 +833,11 @@ class Organizer:
                 return {"task": None, "summary": [], "items": []}
             summary = db.execute("""SELECT status,count(*) AS count,sum(bytes) AS bytes FROM simulation_results
                                   WHERE task=? GROUP BY status""", (tasks["id"],))
-            items = db.execute("""SELECT source,path,category,status,reason,destination,bytes FROM simulation_results
+            items = db.execute("""SELECT source,path,category,status,reason,destination,bytes,folder_matches FROM simulation_results
                                 WHERE task=? ORDER BY CASE status WHEN 'planned_copy' THEN 0 WHEN 'review' THEN 1
                                 WHEN 'blocked' THEN 2 ELSE 3 END, source, path LIMIT 100 OFFSET ?""",
                                (tasks["id"], offset))
-            return {"task": dict(tasks), "summary": [dict(row) for row in summary], "items": [dict(row) for row in items]}
+            return {"task": dict(tasks), "summary": [dict(row) for row in summary], "items": [{**dict(row), "folder_matches": json.loads(row["folder_matches"])} for row in items]}
 
     def inventory(self):
         entries = []
@@ -997,6 +1057,10 @@ class Organizer:
                     return partial(self.record, source, display, manual or "unknown", reason, context)
         except (ValueError, OSError):
             return
+        if not packed:
+            matches, preferred = self.folder_matches(path, manual)
+            context["folder_matches"] = matches
+            context["preferred_folder"] = preferred
         return partial(self.finish_inspection, source, path, dry, packed, display, mark, actual[2], evidence, context)
 
     @serialized_write
@@ -1025,6 +1089,9 @@ class Organizer:
             decision.update(kind=kind)
             if kind != "episode":
                 decision.update(season=0, episode=None if kind == "movie" else decision.get("episode"))
+        if (not rules and self.preserve_existing and context.get("preferred_folder")
+                and decision.get("title")):
+            decision["title"] = context["preferred_folder"]
         candidates = triage.proposal(path, self.candidate_rows(path), self.similarity_weight)
         context.update(candidates=candidates, rule=rules[0]["pattern"] if rules else None)
         context["conflicts"] = [

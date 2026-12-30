@@ -204,6 +204,26 @@ async function loadMetadata() {
   }
   render();
 }
+function showFolderMatches(matches, parent, select) {
+  if (!matches?.length) return;
+  const details = element('details', '', parent);
+  element('summary', 'Pastas correspondentes (' + matches.length + ')', details);
+  const kinds = {exact:'Nome exato', qualifier:'Nome com complemento', levenshtein:'Variação de escrita'};
+  const list = element('ul', '', details);
+  for (const match of matches) {
+    const item = element('li', '', list);
+    const source = match.provider ? ' · ' + ({anidb:'AniDB', anilist:'AniList', tmdb:'TMDB'}[match.provider] || match.provider) : '';
+    element('span', match.title + ' · ' + (match.similarity * 100).toFixed(1).replace(/\.0$/, '') +
+      '% · ' + kinds[match.method] + source +
+      (match.provider && match.matched_title ? ' · ' + match.matched_title : ''), item);
+    if (select) {
+      const button = element('button', 'Usar pasta', item);
+      button.type = 'button';
+      button.classList.add('ms-2');
+      button.onclick = () => select(match.title);
+    }
+  }
+}
 function metadataLookup(row, parent) {
   const options = element('div','',parent);
   const group = element('select','',element('label','Buscar como',options));
@@ -291,6 +311,10 @@ async function refresh() {
     for (const candidate of context.candidates || []) {
       element('option',candidate.example+' · '+Math.round(candidate.similarity*100)+'% · '+candidate.reason.join(', '),matches).value = candidate.id;
     }
+    showFolderMatches(context.folder_matches, form, folder => {
+      matches.value = '';
+      title.value = folder;
+    });
     matches.onchange = () => {
       const match = (context.candidates || []).find(row => row.id === Number(matches.value));
       if (match) {
@@ -436,6 +460,7 @@ async function loadSimulation(append=false) {
     element('strong',(resultStatus[row.status] || row.status) + ' · ' + row.path,card);
     if (row.destination) element('p',(row.reason === 'already_in_library' ? 'Já na biblioteca: ' : row.reason === 'candidate_in_library' ? 'Candidato na biblioteca: ' : 'Destino previsto: ') + row.destination,card);
     element('small',resultReason[row.reason] || row.reason,card);
+    showFolderMatches(row.folder_matches, card);
     contentControls(row,card);
   }
   simulationOffset += report.items.length;

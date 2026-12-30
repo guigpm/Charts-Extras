@@ -206,3 +206,13 @@ A lista vazia desativa as exclusões configuradas.
 Em **Acompanhamento → Fila**, use **Remover da fila** para cancelar
 uma tarefa pendente. O histórico registra o cancelamento. Tarefas
 em execução continuam até terminar.
+
+## Correspondência com pastas da biblioteca
+
+O scanner compara o título com as pastas existentes. Quando não encontra
+nome exato ou com complemento conhecido, consulta as fontes configuradas
+em séries ou filmes e compara os nomes alternativos encontrados. A
+distância de Levenshtein sugere variações acima de 90% de similaridade.
+A lista mostra o tipo de correspondência e a fonte em TESTE e na revisão.
+A pasta mais bem classificada pode preencher a sugestão. As regras
+aprendidas têm prioridade e a sugestão de pasta não aprova cópias.

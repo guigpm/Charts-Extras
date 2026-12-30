@@ -14,7 +14,8 @@ from unittest.mock import patch
 
 import httpx
 from fastapi.testclient import TestClient
-from anime_organizer import media
+from anime_organizer import media, triage
+from anime_organizer.metadata import MetadataSources
 from anime_organizer.app import create_app
 from anime_organizer.organizer import Organizer
 from anime_organizer.torrents import TorrentInventory
@@ -222,6 +223,38 @@ class OrganizerTest(unittest.TestCase):
         self.assertEqual(restarted.simulation_report()["task"]["status"], "done")
         self.assertEqual(len(restarted.simulation_report()["items"]), 2)
         self.assertEqual(restarted.rows("SELECT * FROM files"), [])
+
+    def test_folder_matching_ranks_local_names_and_reuses_configured_anidb_alias(self):
+        app = self.organizer()
+        name = "Shingeki no Kyojin"
+        original = self.source / f"{name} S01E01.mkv"
+        original.write_bytes(b"anime example")
+        (self.library / "Attack on Titan (2013)").mkdir()
+        calls = []
+
+        def lookup(request):
+            calls.append(request.url.host)
+            return httpx.Response(200, content=b'<animetitles><anime aid="1"><title>Shingeki no Kyojin</title><title>Attack on Titan</title></anime></animetitles>')
+
+        app.metadata = MetadataSources(transport=httpx.MockTransport(lookup))
+        with app.db() as db:
+            db.execute("INSERT INTO settings VALUES ('metadata_priority', ?)", ('{"series":["anidb"],"movies":[]}',))
+        app.enqueue("scan")
+        app.step()
+        row = next(row for row in app.simulation_report()["items"] if row["path"] == original.name)
+        self.assertEqual(calls, ["anidb.net"])
+        self.assertEqual(row["folder_matches"][0]["provider"], "anidb")
+        self.assertEqual(row["folder_matches"][0]["method"], "qualifier")
+        self.assertTrue(row["destination"].startswith("Attack on Titan (2013)/"))
+        self.assertEqual(row["status"], "review")
+
+        app.folder_names = (name, name + " - Local nickname", "Shingeki no Kyojin (Season 2)", "Unrelated")
+        with patch.object(app.metadata, "find", side_effect=AssertionError("exact local match should suffice")):
+            matches, preferred = app.find_library_folders(name, "series")
+        self.assertEqual(preferred, name)
+        self.assertEqual([row["method"] for row in matches], ["exact", "qualifier"])
+        self.assertGreater(triage.folder_score("Shingeki no Kyojin", "Shingeki no Kyojinx")[0], 0.90)
+        self.assertEqual(triage.folder_score("Attack on Titan (2013)", "Attack on Titan (2023)")[0], 0)
 
     def test_queued_task_can_be_cancelled_without_discarding_history(self):
         app = self.organizer()
