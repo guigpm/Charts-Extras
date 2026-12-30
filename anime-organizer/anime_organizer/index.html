@@ -15,7 +15,7 @@
       <button class="nav-link active" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#overview" aria-selected="true">Acompanhamento</button>
       <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#review">Triagem</button>
       <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#collection">Biblioteca</button>
-      <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#settings">Metadados</button>
+      <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" id="settings-tab" data-bs-target="#settings" aria-controls="settings">Configuração</button>
     </nav>
   </aside>
   <main>
@@ -44,21 +44,6 @@
             <div><small>Decorrido</small><strong id="job-elapsed">—</strong></div>
             <div><small>Restante na etapa</small><strong id="job-eta">—</strong></div>
           </div>
-        </section>
-        <section class="panel">
-          <h2>Configuração da varredura</h2>
-          <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
-            <button type="button" class="btn btn-outline-secondary" id="toggle-test-mode" disabled>Consultar modo TESTE…</button>
-            <span id="test-mode-feedback" class="text-body-secondary" role="status"></span>
-          </div>
-          <form id="scan-settings" class="row g-2 align-items-end">
-            <div class="col-auto">
-              <label class="form-label" for="scan-workers">Threads de análise</label>
-              <input class="form-control" id="scan-workers" type="number" min="1" max="16" step="1" value="2" required disabled>
-            </div>
-            <div class="col-auto"><button class="btn btn-outline-secondary" id="save-scan-workers" disabled>Salvar</button></div>
-          </form>
-          <p class="text-body-secondary mt-2 mb-0" id="scan-settings-feedback" role="status">Aplica-se na próxima varredura.</p>
         </section>
         <section class="panel" id="simulation"><h2>Resultado esperado</h2>
           <p id="simulation-status" class="text-body-secondary" role="status"></p>
@@ -101,7 +86,22 @@
           <div id="library"></div>
         </section>
       </div>
-      <div class="tab-pane" id="settings" role="tabpanel">
+      <div class="tab-pane" id="settings" role="tabpanel" aria-labelledby="settings-tab">
+        <section class="panel">
+          <h2>Varredura</h2>
+          <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+            <button type="button" class="btn btn-outline-secondary" id="toggle-test-mode" disabled>Consultar modo TESTE…</button>
+            <span id="test-mode-feedback" class="text-body-secondary" role="status"></span>
+          </div>
+          <form id="scan-settings" class="row g-2 align-items-end">
+            <div class="col-auto">
+              <label class="form-label" for="scan-workers">Threads de análise</label>
+              <input class="form-control" id="scan-workers" type="number" min="1" max="16" step="1" value="2" required disabled>
+            </div>
+            <div class="col-auto"><button class="btn btn-outline-secondary" id="save-scan-workers" disabled>Salvar</button></div>
+          </form>
+          <p class="text-body-secondary mt-2 mb-0" id="scan-settings-feedback" role="status">Aplica-se na próxima varredura.</p>
+        </section>
         <section class="panel"><h2>Fontes de metadados</h2><div id="metadata-settings"></div></section>
         <section class="panel" data-test-hidden><h2>Regras aprendidas</h2><div id="rules"></div></section>
       </div>

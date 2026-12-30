@@ -105,7 +105,7 @@ continuam sujeitas à análise normal.
 
 ## Paralelismo da varredura
 
-Em **Acompanhamento → Configuração da varredura**, ajuste **Threads de
+Em **Configuração → Varredura**, ajuste **Threads de
 análise** entre 1 e 16. O padrão é 2. A configuração fica no SQLite
 de Data e entra em vigor na próxima varredura, inclusive em TESTE.
 A preparação de arquivos usa threads para ler mídia, calcular hashes
@@ -114,7 +114,7 @@ O número de threads é compartilhado por essas operações de análise.
 
 ## Modo TESTE pelo painel
 
-Em **Acompanhamento → Configuração da varredura**, use **Desativar TESTE**
+Em **Configuração → Varredura**, use **Desativar TESTE**
 e confirme para liberar operações reais. Execute **Varrer origens** ou
 use as aprovações conforme sua política. O botão **Ativar TESTE** volta
 a bloquear gravações e transforma varreduras operacionais ainda na fila
