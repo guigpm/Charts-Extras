@@ -151,7 +151,8 @@ class Organizer:
         self.min_bytes = min_bytes
         self.videos = set(video_extensions.lower().split(","))
         self.subtitles = set(subtitle_extensions.lower().split(","))
-        self.dry = dry
+        self.initial_dry = dry
+        self.simulation = False
         self.automatic = automatic
         self.verify = checksum
         self.specials_dir = media.safe_component(specials_dir)
@@ -194,7 +195,7 @@ class Organizer:
             db.execute("CREATE INDEX IF NOT EXISTS inventory_sha256 ON inventory(sha256)")
             db.execute("UPDATE rules SET created=updated WHERE created IS NULL")
             db.execute("UPDATE tasks SET status='queued',resumes=resumes+1 WHERE status='running'")
-            if self.dry:
+            if self.test_mode(db):
                 db.execute("UPDATE tasks SET dry=1 WHERE kind='scan' AND status='queued'")
 
     @contextmanager
@@ -211,11 +212,43 @@ class Organizer:
         with self.db() as db:
             return [dict(row) for row in db.execute(sql, args)]
 
+    def test_mode(self, db):
+        if self.simulation:
+            return True
+        row = db.execute("SELECT value FROM settings WHERE name='test_mode'").fetchone()
+        return row["value"] == "true" if row else self.initial_dry
+
+    @property
+    def dry(self):
+        with self.db() as db:
+            return self.test_mode(db)
+
+    def set_test_mode(self, enabled):
+        with self.db() as db:
+            db.execute("PRAGMA busy_timeout=0")
+            try:
+                db.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as error:
+                if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                    raise ValueError("Há uma gravação em andamento. Tente novamente quando ela terminar.") from error
+                raise
+            if enabled:
+                active = db.execute("""SELECT 1 FROM tasks WHERE status='running'
+                                       AND (kind!='scan' OR dry=0)""").fetchone()
+                if active:
+                    raise ValueError("Aguarde a tarefa operacional terminar para ativar o TESTE.")
+                db.execute("UPDATE tasks SET dry=1 WHERE kind='scan' AND status='queued'")
+                db.execute("""UPDATE tasks SET status='skipped', detail='test_mode', finished=unixepoch()
+                              WHERE kind='export' AND status='queued'""")
+            db.execute("""INSERT INTO settings(name,value) VALUES ('test_mode',?)
+                          ON CONFLICT(name) DO UPDATE SET value=excluded.value""",
+                       ("true" if enabled else "false",))
+
     def enqueue(self, kind, dry=False):
-        if self.dry and kind == "scan":
-            dry = True
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            if kind == "scan" and self.test_mode(db):
+                dry = True
             pending = db.execute("SELECT id FROM tasks WHERE kind=? AND dry=? AND status='queued'", (kind, dry)).fetchone()
             if pending:
                 return pending["id"]
@@ -227,16 +260,17 @@ class Organizer:
             task = db.execute("SELECT * FROM tasks WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
             if not task:
                 return
+            test_at_start = self.test_mode(db)
             db.execute("UPDATE tasks SET status='running', started=coalesce(started,unixepoch()) WHERE id=?", (task["id"],))
         self.progress.start(task)
         status, detail = "done", None
         try:
             if task["kind"] == "scan":
-                if task["dry"] or self.dry:
+                if task["dry"] or test_at_start:
                     self.simulate(task["id"])
                 else:
                     self.scan()
-            elif self.dry:
+            elif test_at_start:
                 status, detail = "skipped", "test_mode"
             elif task["kind"] == "inventory":
                 self.inventory()
@@ -379,7 +413,7 @@ class Organizer:
         with TemporaryDirectory(dir=self.temporary, prefix="anime-test-") as temporary:
             simulation = copy(self)
             simulation.database = Path(temporary) / "analysis.sqlite3"
-            simulation.dry = True
+            simulation.simulation = True
             with self.db() as original, simulation.db() as snapshot:
                 original.backup(snapshot)
                 snapshot.execute("DELETE FROM downloads")
@@ -815,10 +849,10 @@ class Organizer:
         return {"destination": str(placement.destination), "exists": exists}
 
     def approve(self, identity, decision):
-        if self.dry:
-            raise ValueError("Disable dry-run before approving copies")
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            if self.test_mode(db):
+                raise ValueError("Disable dry-run before approving copies")
             row = db.execute("SELECT * FROM files WHERE id=? AND status='pending'", (identity,)).fetchone()
             if not row:
                 raise ValueError("File is not pending")
@@ -917,25 +951,27 @@ class Organizer:
 
     def export(self):
         self.progress.phase("exporting")
-        if self.dry or not self.knowledge:
-            raise ValueError("Knowledge export is disabled")
-        rows = self.rows("SELECT destination,status,updated FROM files WHERE destination IS NOT NULL AND status IN ('organized','duplicate') ORDER BY destination")
-        content = "# Biblioteca de animes\n\n" + "".join(
-            f"- {json.dumps(row['destination'], ensure_ascii=False)} — {row['status']} — Unix {row['updated']}\n"
-            for row in rows)
-        specials = self.rows("SELECT specials.metadata,files.destination FROM specials JOIN files ON files.id=specials.file "
-                             "WHERE files.status IN ('organized','duplicate') ORDER BY files.destination")
-        if specials:
-            content += "\n## Conteúdo especial e ordem de exibição\n\n"
-            for row in specials:
-                entry = json.loads(row["metadata"])
-                entry["path"] = row["destination"]
-                entry["watch_order"] = entry.get("watch_order") or "Inconclusiva; requer confirmação"
-                entry["canon"] = entry.get("canon") or "unknown"
-                content += "- " + json.dumps(entry, ensure_ascii=False) + "\n"
-        rules = self.rows("SELECT pattern,decision,priority FROM rules WHERE active=1 ORDER BY priority DESC,pattern")
-        if rules:
-            content += "\n## Regras confirmadas\n\n"
-            for row in rules:
-                content += "- " + json.dumps({**row, "decision": json.loads(row["decision"])}, ensure_ascii=False) + "\n"
-        media.publish(self.knowledge, ("catalogo.md",), lambda f: f.write(content.encode()), replace=True)
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self.test_mode(db) or not self.knowledge:
+                raise ValueError("Knowledge export is disabled")
+            rows = self.rows("SELECT destination,status,updated FROM files WHERE destination IS NOT NULL AND status IN ('organized','duplicate') ORDER BY destination")
+            content = "# Biblioteca de animes\n\n" + "".join(
+                f"- {json.dumps(row['destination'], ensure_ascii=False)} — {row['status']} — Unix {row['updated']}\n"
+                for row in rows)
+            specials = self.rows("SELECT specials.metadata,files.destination FROM specials JOIN files ON files.id=specials.file "
+                                 "WHERE files.status IN ('organized','duplicate') ORDER BY files.destination")
+            if specials:
+                content += "\n## Conteúdo especial e ordem de exibição\n\n"
+                for row in specials:
+                    entry = json.loads(row["metadata"])
+                    entry["path"] = row["destination"]
+                    entry["watch_order"] = entry.get("watch_order") or "Inconclusiva; requer confirmação"
+                    entry["canon"] = entry.get("canon") or "unknown"
+                    content += "- " + json.dumps(entry, ensure_ascii=False) + "\n"
+            rules = self.rows("SELECT pattern,decision,priority FROM rules WHERE active=1 ORDER BY priority DESC,pattern")
+            if rules:
+                content += "\n## Regras confirmadas\n\n"
+                for row in rules:
+                    content += "- " + json.dumps({**row, "decision": json.loads(row["decision"])}, ensure_ascii=False) + "\n"
+            media.publish(self.knowledge, ("catalogo.md",), lambda f: f.write(content.encode()), replace=True)

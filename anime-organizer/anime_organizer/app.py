@@ -60,6 +60,10 @@ class ContentDecision(BaseModel):
                       "non_anime_movie", "non_anime_series"]
 
 
+class TestModeSettings(BaseModel):
+    enabled: bool = Field(strict=True)
+
+
 class ScanSettings(BaseModel):
     workers: int = Field(strict=True, ge=1, le=MAX_SCAN_WORKERS)
 
@@ -198,6 +202,14 @@ def create_app(organizer=None, credentials=None, start_worker=True):
     @app.get("/api/animes")
     def library(state: Organizer = Depends(auth)):
         return state.rows("SELECT id,destination,bytes,status,updated,evidence FROM files WHERE destination IS NOT NULL ORDER BY destination LIMIT 500")
+
+    @app.post("/api/scan/test-mode")
+    def set_test_mode(settings: TestModeSettings, state: Organizer = Depends(auth)):
+        try:
+            state.set_test_mode(settings.enabled)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+        return {"dry_run": settings.enabled}
 
     @app.get("/api/scan/settings")
     def scan_settings(state: Organizer = Depends(auth)):

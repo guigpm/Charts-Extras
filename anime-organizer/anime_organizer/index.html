@@ -47,6 +47,10 @@
         </section>
         <section class="panel">
           <h2>Configuração da varredura</h2>
+          <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+            <button type="button" class="btn btn-outline-secondary" id="toggle-test-mode" disabled>Consultar modo TESTE…</button>
+            <span id="test-mode-feedback" class="text-body-secondary" role="status"></span>
+          </div>
           <form id="scan-settings" class="row g-2 align-items-end">
             <div class="col-auto">
               <label class="form-label" for="scan-workers">Threads de análise</label>
@@ -224,6 +228,10 @@ async function refresh() {
   const [status, pending, library, tasks, downloads, inventory, rules, decisions] = await Promise.all(
     ['/api/status','/api/approvals','/api/animes','/api/tasks','/api/downloads','/api/inventory','/api/rules','/api/content-decisions'].map(path => api(path))
   );
+  const toggle = byId('toggle-test-mode');
+  toggle.dataset.enabled = String(status.dry_run);
+  toggle.textContent = status.dry_run ? 'Desativar TESTE' : 'Ativar TESTE';
+  toggle.disabled = false;
   const counts = status.files.map(row => row.status + ' ' + row.count).join(' · ');
   document.querySelectorAll('[data-operational],[data-test-hidden]').forEach(node => node.hidden = status.dry_run);
   byId('status').textContent = (status.dry_run ? 'TESTE ativo · sem cópias'  : 'Gravação habilitada') + (counts ? ' · ' + counts : '');
@@ -526,6 +534,22 @@ async function act(path, body={}) {
 }
 document.querySelectorAll('[data-op]').forEach(button => button.onclick = () => act(button.dataset.op));
 byId('refresh').onclick = () => Promise.all([refresh(),loadSimulation(),loadHistory(),loadAnalysis()]).catch(error => byId('notice').textContent = error.message);
+byId('toggle-test-mode').onclick = async event => {
+  const button = event.currentTarget;
+  const enabled = button.dataset.enabled !== 'true';
+  const feedback = byId('test-mode-feedback');
+  if (!enabled && !confirm('Desativar TESTE e permitir operações reais na biblioteca conforme as regras configuradas?')) return;
+  button.disabled = true;
+  try {
+    await api('/api/scan/test-mode', {enabled});
+    await refresh();
+    feedback.textContent = enabled ? 'TESTE ativado.' : 'TESTE desativado. Use Varrer origens para iniciar a análise operacional.';
+  } catch (error) {
+    feedback.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+};
 const workerInput = byId('scan-workers');
 const workerButton = byId('save-scan-workers');
 const workerFeedback = byId('scan-settings-feedback');

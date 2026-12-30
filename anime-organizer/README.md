@@ -111,3 +111,17 @@ de Data e entra em vigor na próxima varredura, inclusive em TESTE.
 A preparação de arquivos usa threads para ler mídia, calcular hashes
 e consultar FFmpeg/OCR. A fila aplica as decisões e cópias em ordem.
 O número de threads é compartilhado por essas operações de análise.
+
+## Modo TESTE pelo painel
+
+Em **Acompanhamento → Configuração da varredura**, use **Desativar TESTE**
+e confirme para liberar operações reais. Execute **Varrer origens** ou
+use as aprovações conforme sua política. O botão **Ativar TESTE** volta
+a bloquear gravações e transforma varreduras operacionais ainda na fila
+em simulações. Se houver uma operação real em andamento, aguarde o fim.
+Uma simulação iniciada conserva seu modo até terminar.
+
+A escolha fica em SQLite e prevalece sobre o valor inicial do chart.
+Use um chart compatível com controle pelo site para montar biblioteca e
+exportação com permissão de gravação no pod. O app bloqueia gravações
+nesses destinos durante TESTE. As origens seguem somente leitura.

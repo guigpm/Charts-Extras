@@ -205,6 +205,38 @@ class OrganizerTest(unittest.TestCase):
             self.assertEqual(report["items"][0]["status"], "review")
             self.assertEqual(report["items"][0]["destination"], "Anime/Season 01/Anime - S01E01.mkv")
 
+    def test_test_mode_switch_preserves_test_tasks_and_blocks_active_writes(self):
+        app = self.organizer()
+        task = app.enqueue("scan")
+        credentials = ("admin", "test-only-credential")
+        route = "/api/scan/test-mode"
+        with TestClient(create_app(app, credentials, False)) as client:
+            self.assertEqual(client.post(route, json={"enabled": False}).status_code, 401)
+            self.assertEqual(client.post(route, auth=credentials, json={"enabled": "false"}).status_code, 422)
+            with app.db() as db:
+                db.execute("UPDATE tasks SET status='running' WHERE id=?", (task,))
+            response = client.post(route, auth=credentials, json={"enabled": False})
+            self.assertEqual(response.json(), {"dry_run": False})
+            self.assertFalse(self.organizer().dry)
+            with app.db() as db:
+                db.execute("UPDATE tasks SET status='queued' WHERE id=?", (task,))
+            app.step()
+            self.assertEqual(app.rows("SELECT dry FROM tasks WHERE id=?", (task,))[0]["dry"], 1)
+            self.assertFalse(list(self.library.iterdir()))
+
+            operational = app.enqueue("scan")
+            with app.db() as db:
+                db.execute("UPDATE tasks SET status='running' WHERE id=?", (operational,))
+            self.assertEqual(client.post(route, auth=credentials, json={"enabled": True}).status_code, 409)
+            with app.db() as db:
+                db.execute("UPDATE tasks SET status='queued' WHERE id=?", (operational,))
+            with app.db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.assertEqual(client.post(route, auth=credentials, json={"enabled": True}).status_code, 409)
+            self.assertEqual(client.post(route, auth=credentials, json={"enabled": True}).json(), {"dry_run": True})
+            self.assertEqual(app.rows("SELECT dry FROM tasks WHERE id=?", (operational,))[0]["dry"], 1)
+            self.assertTrue(self.organizer(dry=False).dry)
+
     def test_current_task_api_reports_phase_path_progress_and_estimated_time(self):
         app = self.organizer(dry=True)
         credentials = ("admin", "test-only-credential")
