@@ -223,3 +223,11 @@ válidas sem resultado, seis horas. Falhas de rede e de API não são
 armazenadas como ausência. A busca de pastas usa somente fontes
 habilitadas na ordem salva, parando na primeira que encontrar uma
 pasta correspondente.
+
+A varredura encaminha primeiro arquivos sem candidato na biblioteca.
+A verificação integral dos candidatos por amostra acontece na etapa
+**Verificando candidatos na biblioteca**, depois de concluir o
+encaminhamento dos novos. Cópias automáticas autorizadas nessa
+primeira etapa são publicadas antes da segunda. Cópias idênticas
+já presentes são registradas sem nova cópia. O TESTE rápido continua
+marcando candidatos para revisão sem ler os vídeos inteiros.

@@ -256,6 +256,35 @@ class OrganizerTest(unittest.TestCase):
         self.assertGreater(triage.folder_score("Shingeki no Kyojin", "Shingeki no Kyojinx")[0], 0.90)
         self.assertEqual(triage.folder_score("Attack on Titan (2013)", "Attack on Titan (2023)")[0], 0)
 
+    def test_scan_copies_new_video_before_verifying_library_candidate(self):
+        app = self.organizer(dry=False, auto=True)
+        duplicate = self.library / "Already there.mkv"
+        duplicate.write_bytes(self.original.read_bytes())
+        (self.source / "Anime S01E02.mkv").write_bytes(b"new synthetic media")
+        target = self.library / "Anime/Season 01/Anime - S01E02.mkv"
+        with app.db() as db:
+            app.save_rule(db, "anime", {"title": "Anime"}, None, 10)
+        with self.original.open("rb") as video:
+            original_marker = media.fingerprint(video)
+        checksum = media.checksum
+        confirmed = []
+
+        def check(handle):
+            if media.fingerprint(handle) == original_marker:
+                self.assertTrue(target.exists(), "new copy must precede candidate verification")
+                self.assertEqual(app.progress.snapshot()["phase"], "verifying_library")
+                confirmed.append(True)
+            return checksum(handle)
+
+        app.enqueue("scan")
+        with app.writer_service(), patch.object(media, "checksum", side_effect=check):
+            app.step()
+        self.assertEqual(confirmed, [True])
+        self.assertTrue(target.is_file())
+        self.assertFalse((target.parent / "Anime - S01E01.mkv").exists())
+        self.assertEqual(app.rows("SELECT reason FROM downloads WHERE path=?", (self.original.name,)),
+                         [{"reason": "already_in_library"}])
+
     def test_folder_search_uses_provider_priority_and_persistent_cache(self):
         app = self.organizer()
         calls = []

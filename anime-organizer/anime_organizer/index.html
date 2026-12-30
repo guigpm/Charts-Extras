@@ -510,7 +510,7 @@ async function refreshQueue() {
   renderQueue(await api('/api/tasks?active=true'));
 }
 const phases = {preparing:'Preparando', count_library:'Contando arquivos da biblioteca', inventory:'Inventariando biblioteca',
-  torrent_status:'Consultando torrents', count_sources:'Contando arquivos nas origens', scanning:'Analisando arquivos',
+  torrent_status:'Consultando torrents', count_sources:'Contando arquivos nas origens', scanning:'Priorizando arquivos novos', verifying_library:'Verificando candidatos na biblioteca',
   checking_checkpoint:'Conferindo ponto de retomada', writing_report:'Gerando o resultado esperado', exporting:'Exportando Markdown'};
 function duration(seconds) {
   if (seconds === null || seconds === undefined) return '—';

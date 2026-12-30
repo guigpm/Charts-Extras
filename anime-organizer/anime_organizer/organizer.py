@@ -25,6 +25,7 @@ DEFAULT_SCAN_WORKERS = 2
 MAX_SCAN_WORKERS = 16
 WRITE_RETRY_DELAY = 3
 WRITE_ATTEMPTS = 3
+DEFERRED_CONFIRMATION = object()
 LOG = logging.getLogger(__name__)
 
 
@@ -666,7 +667,8 @@ class Organizer:
         self.folder_cache = {}
         self.progress.phase("torrent_status")
         torrents = self.torrents.fetch() if self.torrents else None
-        prepare = partial(self.prepare_scan_file, dry=dry or self.dry, torrents=torrents)
+        dry = dry or self.dry
+        prepare = partial(self.prepare_scan_file, dry=dry, torrents=torrents)
         files = self.enumerate_files(self.sources, "count_sources",
                                      ignored_dirs={name.casefold() for name in self.ignored_directories()})
         checkpoints = {}
@@ -690,7 +692,15 @@ class Organizer:
                 files = pending_files
         self.progress.phase("scanning", total)
         self.progress.update(done=reused, reused=reused)
-        # Keep only one bounded window in flight and apply decisions in traversal order.
+        deferred = self.scan_batch(files, workers, partial(prepare, defer_confirmation=not dry or self.confirm_test_matches),
+                                   done=reused)
+        if deferred:
+            self.progress.phase("verifying_library", len(deferred))
+            self.scan_batch(deferred, workers, prepare)
+
+    def scan_batch(self, files, workers, prepare, *, done=0):
+        # Apply decisions in traversal order and drain the writer before the next phase.
+        deferred = []
         if files:
             self.progress.update(path=str(files[0][1]))
         pending = deque()
@@ -705,11 +715,13 @@ class Organizer:
                 remaining = iter(files)
                 for _, (root, path) in zip(range(workers), remaining):
                     pending.append(submit(pool, root, path))
-                done = reused
                 while pending:
                     root, path, stamp, future = pending.popleft()
                     self.progress.update(path=str(path))
                     action = future.result()
+                    if action is DEFERRED_CONFIRMATION:
+                        deferred.append((root, path))
+                        action = None
                     if self.simulation and action:
                         action = partial(self.checkpoint_action, action, root, path, stamp)
                     if action:
@@ -727,12 +739,13 @@ class Organizer:
             self.run_write(lambda: None)
         for write in writes:
             write.result()
+        return deferred
 
     def record_blocked(self, root, path, category, reason, context):
         self.record(root, path, category, reason, context)
         self.block_pending(root, path)
 
-    def prepare_scan_file(self, root, relative, *, dry, torrents):
+    def prepare_scan_file(self, root, relative, *, dry, torrents, defer_confirmation=False):
         category, reason = triage.classify(relative, self.videos, self.subtitles, self.excluded)
         torrent, blocked = self.torrents.evidence(root, relative, torrents) if self.torrents else (None, None)
         context = {"parent": str(relative.parent), "torrent": torrent}
@@ -742,7 +755,8 @@ class Organizer:
         if blocked and category in {"archive", "unknown"}:
             return partial(self.record_blocked, root, relative, category, blocked, context)
         if reason == "anime_identity_unconfirmed":
-            return self.prepare_inspection(str(root), root, relative, dry, torrent=torrent)
+            return self.prepare_inspection(str(root), root, relative, dry, torrent=torrent,
+                                           defer_confirmation=defer_confirmation)
         if category == "archive":
             if not dry:
                 return partial(self.scan_archive, root, relative, torrent=torrent)
@@ -978,7 +992,7 @@ class Organizer:
                 continue
         return None, digest
 
-    def analyze(self, handle, source, path, actual, sidecars, dry):
+    def analyze(self, handle, source, path, actual, sidecars, dry, *, defer_confirmation=False):
         # Probe inputs can change independently of the video.
         def probe_inputs():
             markers = []
@@ -1012,7 +1026,9 @@ class Organizer:
         old_sample = saved.get("sample_sha256", "") if saved else ""
         sample_digest = old_sample or media.sample_checksum(handle, actual[2])
         match, digest = self.library_match(handle, actual, old_digest, sample_digest,
-                                           confirm=not dry or self.confirm_test_matches)
+                                           confirm=(not dry or self.confirm_test_matches) and not defer_confirmation)
+        if defer_confirmation and match and not match[1]:
+            return None, match
         candidate = match[0] if match and not match[1] else None
         reusable = saved and (saved["inputs"] == inputs or (not saved["inputs"] and dry and match and not sidecars))
         if reusable:
@@ -1020,7 +1036,7 @@ class Organizer:
                     and candidate == saved.get("library_candidate")):
                 return json.loads(saved["evidence"]), match
             inputs, dry, evidence = saved["inputs"], saved["tested"], json.loads(saved["evidence"])
-        elif dry and match and not sidecars:
+        elif match and (dry or match[1]) and not sidecars:
             # TESTE can report a library candidate without probing the media.
             inputs, evidence = "", []
         else:
@@ -1053,7 +1069,7 @@ class Organizer:
         if action:
             action()
 
-    def prepare_inspection(self, source, root, path, dry, *, packed=None, torrent=None):
+    def prepare_inspection(self, source, root, path, dry, *, packed=None, torrent=None, defer_confirmation=False):
         display = f"{packed['archive']} :: {path}" if packed else str(path)
         manual = self.content_decision(source, display)
         if manual and manual not in triage.ANIME:
@@ -1079,15 +1095,19 @@ class Organizer:
                     if packed:
                         evidence = media.inspect(handle, sidecars, **self.ocr)
                     else:
-                        evidence, match = self.analyze(handle, source, path, actual, sidecars, dry)
+                        evidence, match = self.analyze(handle, source, path, actual, sidecars, dry,
+                                                       defer_confirmation=defer_confirmation)
+                        if evidence is None:
+                            return DEFERRED_CONFIRMATION
                 except (subprocess.SubprocessError, ValueError, OSError):
                     evidence = [{"type": "unreadable", "confirmed": False}]
                 if media.fingerprint(handle) != actual:
                     return
-                if dry and match:
+                if match and (dry or match[1]):
                     context["library_match"], confirmed = match
                     reason = "already_in_library" if confirmed else "candidate_in_library"
-                    return partial(self.record, source, display, manual or "unknown", reason, context)
+                    record = self.record if dry else self.record_blocked
+                    return partial(record, source, display, manual or "unknown", reason, context)
         except (ValueError, OSError):
             return
         if not packed:
