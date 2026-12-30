@@ -110,7 +110,11 @@ class OrganizerTest(unittest.TestCase):
         self.assertEqual(len(resumed.rows("SELECT * FROM files")), 2)
         resumed.approve(1, self.decision)
         credentials = ("admin", "test-only-credential")
+        with resumed.db() as db:
+            db.execute("INSERT INTO tasks(kind,status,started) VALUES ('inventory','done',1)")
         with TestClient(create_app(resumed, credentials, False)) as client:
+            legacy = client.get("/api/tasks/history?q=inventory", auth=credentials).json()
+            self.assertIsNone(legacy[0]["elapsed_seconds"])
             history = client.get("/api/tasks/history?q=teste", auth=credentials).json()
             self.assertEqual((history[0]["id"], history[0]["status"], history[0]["resumes"]), (task, "done", 1))
             records = client.get("/api/analysis", params={"duplicates": True, "q": first[0]["sha256"]},

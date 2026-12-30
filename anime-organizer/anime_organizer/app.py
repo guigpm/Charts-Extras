@@ -207,7 +207,8 @@ def create_app(organizer=None, credentials=None, start_worker=True):
 
     @app.get("/api/tasks/history")
     def task_history(q: str = "", offset: int = 0, state: Organizer = Depends(auth)):
-        return state.rows("""SELECT *, coalesce(finished,unixepoch())-started AS elapsed_seconds
+        return state.rows("""SELECT *, CASE WHEN status IN ('queued','running') THEN unixepoch()
+                             ELSE finished END - started AS elapsed_seconds
                              FROM tasks WHERE instr(lower('#' || id || ' ' || kind || ' ' || status || ' ' ||
                              CASE kind WHEN 'scan' THEN 'varredura' WHEN 'inventory' THEN 'inventário'
                              ELSE 'exportação' END || ' ' ||
