@@ -216,3 +216,10 @@ distância de Levenshtein sugere variações acima de 90% de similaridade.
 A lista mostra o tipo de correspondência e a fonte em TESTE e na revisão.
 A pasta mais bem classificada pode preencher a sugestão. As regras
 aprendidas têm prioridade e a sugestão de pasta não aprova cópias.
+
+As consultas são guardadas no SQLite de Data por provedor, título
+normalizado e tipo. Resultados positivos duram sete dias e buscas
+válidas sem resultado, seis horas. Falhas de rede e de API não são
+armazenadas como ausência. A busca de pastas usa somente fontes
+habilitadas na ordem salva, parando na primeira que encontrar uma
+pasta correspondente.

@@ -135,15 +135,22 @@ class MetadataSources:
                           "year": int(year) if year.isdecimal() else None, "anime": None})
         return found
 
-    def find(self, title, group, priority):
+    def find(self, title, group, priority, *, cache=None):
         matches = []
         attempts = []
+        key = normalized(title)
         with httpx.Client(timeout=8, trust_env=False, transport=self.transport) as client:
             for provider in priority:
                 if provider not in SOURCES:
                     continue
                 try:
-                    candidates = getattr(self, provider)(client, title, group)
+                    if provider == "tmdb" and not self.tmdb_token:
+                        raise ValueError("Missing TMDB token")
+                    candidates = cache.cached_metadata(provider, key, group) if cache else None
+                    if candidates is None:
+                        candidates = getattr(self, provider)(client, title, group)
+                        if cache:
+                            cache.cache_metadata(provider, key, group, candidates)
                 except (httpx.HTTPError, ValueError, KeyError, TypeError, OSError, EOFError, ET.ParseError):
                     attempts.append({"provider": provider, "status": "unavailable"})
                     continue

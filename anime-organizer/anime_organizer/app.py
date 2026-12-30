@@ -336,13 +336,9 @@ def create_app(organizer=None, credentials=None, start_worker=True):
                              WHERE ?='' OR category=? ORDER BY updated DESC,path LIMIT 100 OFFSET ?""",
                           (category, category, max(0, offset)))
 
-    def metadata_priority(state):
-        rows = state.rows("SELECT value FROM settings WHERE name='metadata_priority'")
-        return json.loads(rows[0]["value"]) if rows else {"series": [], "movies": []}
-
     @app.get("/api/metadata/settings")
     def get_metadata_settings(request: Request, state: Organizer = Depends(auth)):
-        return {"priority": metadata_priority(state), "providers": request.app.state.metadata.available()}
+        return {"priority": state.metadata_priority(), "providers": request.app.state.metadata.available()}
 
     @app.post("/api/metadata/settings")
     @write_route
@@ -365,10 +361,10 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             raise HTTPException(404, "Select a video from the analysis results")
         name, _, parsed = media_name(path)
         title = (lookup.title or parsed.get("title") or name).strip()[:180]
-        priority = metadata_priority(state)[lookup.group]
+        priority = state.metadata_priority()[lookup.group]
         if not priority:
             raise HTTPException(409, "Enable at least one metadata source for this group")
-        return {"title": title, **request.app.state.metadata.find(title, lookup.group, priority)}
+        return {"title": title, **request.app.state.metadata.find(title, lookup.group, priority, cache=state)}
 
     @app.get("/api/content-decisions")
     def content_decisions(state: Organizer = Depends(auth)):

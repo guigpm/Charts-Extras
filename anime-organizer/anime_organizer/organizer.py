@@ -40,6 +40,11 @@ def serialized_write(method):
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS metadata_lookup_cache (
+  provider TEXT NOT NULL, title_key TEXT NOT NULL, media_group TEXT NOT NULL,
+  results TEXT NOT NULL, expires_at INTEGER NOT NULL,
+  PRIMARY KEY(provider,title_key,media_group)
+);
 CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
   dry INTEGER NOT NULL DEFAULT 0, started INTEGER, detail TEXT
@@ -224,6 +229,7 @@ class Organizer:
                     if name not in present:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
             db.execute("CREATE INDEX IF NOT EXISTS inventory_sha256 ON inventory(sha256)")
+            db.execute("DELETE FROM metadata_lookup_cache WHERE expires_at<=unixepoch()")
             db.execute("UPDATE rules SET created=updated WHERE created IS NULL")
             db.execute("UPDATE tasks SET status='queued',resumes=resumes+1 WHERE status='running'")
             if self.test_mode(db):
@@ -589,8 +595,30 @@ class Organizer:
                 result.set_exception(error)
         return result.result()
 
+    def cached_metadata(self, provider, title_key, group):
+        with self.db(self.analysis_database) as db:
+            row = db.execute("""SELECT results FROM metadata_lookup_cache
+                             WHERE provider=? AND title_key=? AND media_group=? AND expires_at>unixepoch()""",
+                             (provider, title_key, group)).fetchone()
+        return json.loads(row["results"]) if row else None
+
+    def cache_metadata(self, provider, title_key, group, results):
+        ttl = 7 * 24 * 3600 if results else 6 * 3600
+        self.background_write(partial(self.write_statement, """INSERT INTO metadata_lookup_cache
+                      (provider,title_key,media_group,results,expires_at) VALUES (?,?,?,?,unixepoch()+?)
+                      ON CONFLICT(provider,title_key,media_group) DO UPDATE SET
+                      results=excluded.results,expires_at=excluded.expires_at""",
+                      (provider, title_key, group, json.dumps(results), ttl), database=self.analysis_database))
+
+    def metadata_priority(self):
+        with self.db(self.analysis_database) as db:
+            row = db.execute("SELECT value FROM settings WHERE name='metadata_priority'").fetchone()
+        return json.loads(row["value"]) if row else {"series": [], "movies": []}
+
     def find_library_folders(self, title, group):
         def ranked(titles):
+            if not titles:
+                return []
             matches = []
             for folder in self.folder_names:
                 choices = [(triage.folder_score(alias, folder), alias, provider) for alias, provider in titles]
@@ -600,27 +628,32 @@ class Organizer:
                                         provider=provider))
             return sorted(matches, key=lambda row: (-row["similarity"], row["title"].casefold()))
 
-        titles = [(title, None)]
-        matches = ranked(titles)
+        matches = ranked([(title, None)])
+        alternatives = []
         ambiguous_metadata = False
         if self.metadata and self.folder_names and (not matches or matches[0]["method"] == "levenshtein"):
-            rows = self.rows("SELECT value FROM settings WHERE name='metadata_priority'")
-            priority = json.loads(rows[0]["value"]).get(group, []) if rows else []
-            if priority:
-                report = self.metadata.find(title, group, priority)
-                identities = {}
+            for provider in self.metadata_priority().get(group, []):
+                report = self.metadata.find(title, group, [provider], cache=self)
+                titles = {}
+                identities = set()
                 for item in report["matches"]:
-                    identities.setdefault(item["provider"], set()).add(item["id"])
-                    aliases = dict.fromkeys([item["title"], *item.get("aliases", [])])
-                    titles.extend((alias, item["provider"]) for alias in aliases if isinstance(alias, str))
-                ambiguous_metadata = any(len(ids) > 1 for ids in identities.values())
-                matches = ranked(titles)
+                    identities.add(item["id"])
+                    for alias in (item["title"], *item.get("aliases", [])):
+                        if isinstance(alias, str):
+                            titles[alias] = provider
+                candidates = ranked(list(titles.items()))
+                if candidates:
+                    selected = {candidate["title"] for candidate in candidates}
+                    alternatives = [match for match in matches if match["title"] not in selected]
+                    matches = candidates
+                    ambiguous_metadata = len(identities) > 1
+                    break
         preferred = None
         if matches and not ambiguous_metadata:
             best = matches[0]
             if len(matches) == 1 or best["similarity"] > matches[1]["similarity"]:
                 preferred = best["title"]
-        return matches[:10], preferred
+        return (matches + alternatives)[:10], preferred
 
     def scan(self, dry=False, *, refresh_inventory=True, workers=None):
         workers = self.scan_workers() if workers is None else workers

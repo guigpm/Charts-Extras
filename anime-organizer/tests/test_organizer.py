@@ -256,6 +256,70 @@ class OrganizerTest(unittest.TestCase):
         self.assertGreater(triage.folder_score("Shingeki no Kyojin", "Shingeki no Kyojinx")[0], 0.90)
         self.assertEqual(triage.folder_score("Attack on Titan (2013)", "Attack on Titan (2023)")[0], 0)
 
+    def test_folder_search_uses_provider_priority_and_persistent_cache(self):
+        app = self.organizer()
+        calls = []
+
+        def remote(request):
+            host = request.url.host
+            calls.append(host)
+            if host == "anidb.net":
+                return httpx.Response(200, content=b'<animetitles><anime aid="1"><title>Example</title><title>First folder</title></anime></animetitles>')
+            self.assertEqual(host, "graphql.anilist.co")
+            return httpx.Response(200, json={"data": {"Page": {"media": [
+                {"id": 2, "format": "TV", "title": {"romaji": "Example"}, "synonyms": ["Second folder"]},
+            ]}}})
+
+        def configure(state, providers):
+            with state.db() as db:
+                db.execute("INSERT OR REPLACE INTO settings VALUES ('metadata_priority',?)",
+                           (json.dumps({"series": providers, "movies": []}),))
+            state.metadata = MetadataSources(transport=httpx.MockTransport(remote))
+            state.folder_names = ("First folder", "Second folder")
+
+        configure(app, ["anidb", "anilist"])
+        self.assertEqual(app.find_library_folders("Example", "series")[1], "First folder")
+        self.assertEqual(calls, ["anidb.net"])
+
+        restarted = self.organizer()
+        configure(restarted, ["anidb", "anilist"])
+        self.assertEqual(restarted.find_library_folders("EXAMPLE", "series")[1], "First folder")
+        self.assertEqual(calls, ["anidb.net"])
+
+        configure(restarted, ["anilist", "anidb"])
+        self.assertEqual(restarted.find_library_folders("Example", "series")[1], "Second folder")
+        configure(restarted, ["anilist"])
+        restarted.folder_names = ("First folder",)
+        self.assertEqual(restarted.find_library_folders("Example", "series"), ([], None))
+        self.assertEqual(calls, ["anidb.net", "graphql.anilist.co"])
+
+        configure(restarted, ["anidb", "anilist"])
+        restarted.folder_names = ("Second folder",)
+        self.assertEqual(restarted.find_library_folders("Example", "series")[1], "Second folder")
+        self.assertEqual(calls, ["anidb.net", "graphql.anilist.co"])
+
+    def test_metadata_cache_stores_misses_but_retries_errors_and_expired_entries(self):
+        app = self.organizer()
+        calls = []
+
+        def remote(request):
+            calls.append(request.url.params["query"])
+            if calls[-1] == "Unavailable":
+                return httpx.Response(503)
+            return httpx.Response(200, json={"results": []})
+
+        sources = MetadataSources("synthetic-token", httpx.MockTransport(remote))
+        for _ in range(2):
+            report = sources.find("Missing", "movies", ["tmdb"], cache=app)
+            self.assertEqual(report["attempts"][0]["status"], "no_exact_title")
+            report = sources.find("Unavailable", "movies", ["tmdb"], cache=app)
+            self.assertEqual(report["attempts"][0]["status"], "unavailable")
+        self.assertEqual(calls, ["Missing", "Unavailable", "Unavailable"])
+        with app.db() as db:
+            db.execute("UPDATE metadata_lookup_cache SET expires_at=0")
+        sources.find("Missing", "movies", ["tmdb"], cache=app)
+        self.assertEqual(calls[-2:], ["Unavailable", "Missing"])
+
     def test_queued_task_can_be_cancelled_without_discarding_history(self):
         app = self.organizer()
         app.enqueue("scan")
