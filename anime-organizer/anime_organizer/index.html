@@ -436,7 +436,7 @@ const jobKinds = {scan:'Varredura', inventory:'Inventário', export:'Exportaçã
 const jobStates = {queued:'Na fila', running:'Em andamento', done:'Concluído', failed:'Falhou', skipped:'Ignorado'};
 const phases = {preparing:'Preparando', count_library:'Contando arquivos da biblioteca', inventory:'Inventariando biblioteca',
   torrent_status:'Consultando torrents', count_sources:'Contando arquivos nas origens', scanning:'Analisando arquivos',
-  writing_report:'Gerando o resultado esperado', exporting:'Exportando Markdown'};
+  checking_checkpoint:'Conferindo ponto de retomada', writing_report:'Gerando o resultado esperado', exporting:'Exportando Markdown'};
 function duration(seconds) {
   if (seconds === null || seconds === undefined) return '—';
   const hours = Math.floor(seconds / 3600);
@@ -524,7 +524,7 @@ async function refreshProgress() {
     if (running && task?.workers) byId('job-phase').textContent += ' · ' + task.workers + (task.workers === 1 ? ' thread' : ' threads');
     if (task?.resumes && running) byId('job-phase').textContent += ' · Retomada';
     byId('job-percent').textContent = percent == null ? '—' : percent + '%';
-    byId('job-count').textContent = task?.total == null ? '—' : task.done + ' / ' + task.total;
+    byId('job-count').textContent = task?.total == null ? '—' : task.done + ' / ' + task.total + (task.reused ? ' · ' + task.reused + ' retomados' : '');
     byId('job-elapsed').textContent = duration(task?.elapsed_seconds);
     byId('job-eta').textContent = task?.eta_seconds == null ? (running ? 'Calculando…' : '—') : '≈ ' + duration(task.eta_seconds);
     bar.style.width = (percent ?? (running ? 100 : 0)) + '%';

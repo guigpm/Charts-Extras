@@ -159,3 +159,18 @@ resultado de transações que precisam confirmar o commit antes de
 responder. Aprovações e exportações preservam as transações atuais,
 que podem ocupar a gravadora enquanto publicam arquivos. Elas não
 são reexecutadas automaticamente após reinício.
+
+## Retomada do TESTE
+
+O TESTE guarda seu inventário e os resultados confirmados em
+`test-checkpoints/<id>` no volume Data. Após reiniciar, reaproveita
+o inventário da mesma execução e compara o fingerprint dos arquivos
+concluídos apenas com metadados do sistema de arquivos. Os resultados
+persistidos entram no progresso desde a retomada. Arquivos novos ou
+alterados voltam para análise. Uma nova execução atualiza o inventário
+e lê as regras atuais. O checkpoint é descartado após publicar o
+relatório e concluir a tarefa.
+
+Varreduras iniciadas antes dessa versão podem reaproveitar o cache de
+SHA-256, mas precisam construir o primeiro checkpoint. Um SHA-256 novo
+ainda exige leitura integral para confirmar conteúdo idêntico.

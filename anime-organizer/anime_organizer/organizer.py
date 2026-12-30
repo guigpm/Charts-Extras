@@ -11,10 +11,10 @@ import json
 import logging
 from pathlib import Path
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
-from tempfile import TemporaryDirectory
 import time
 from threading import Lock, local
 
@@ -115,7 +115,7 @@ class TaskProgress:
                          "phase": "preparing", "path": "", "done": 0, "total": None}
 
     def phase(self, phase, total=None):
-        self.update(phase=phase, total=total, done=0, path="", phase_started=time.monotonic())
+        self.update(phase=phase, total=total, done=0, reused=0, path="", phase_started=time.monotonic())
 
     def update(self, **fields):
         with self.lock:
@@ -133,7 +133,8 @@ class TaskProgress:
         done, total = task["done"], task["total"]
         running = task["status"] == "running"
         task["percent"] = round(done * 100 / total) if total else (100 if task["status"] == "done" else None)
-        task["eta_seconds"] = round(phase_elapsed * (total - done) / done) if running and total and done >= 3 else None
+        processed = done - task.get("reused", 0)
+        task["eta_seconds"] = round(phase_elapsed * (total - done) / processed) if running and total and processed >= 3 else None
         return task
 
     def finish(self, status):
@@ -155,6 +156,7 @@ class Organizer:
         self.database = Path(data) / "organizer.sqlite3"
         self.analysis_database = self.database
         self.deferred_root = self.database.parent / "pending-analysis"
+        self.checkpoint_root = self.database.parent / "test-checkpoints"
         self.sources = [Path(path) for path in sources]
         self.library = Path(library)
         self.knowledge = Path(knowledge) if knowledge else None
@@ -437,6 +439,13 @@ class Organizer:
         self.write_statement("UPDATE tasks SET status=?, detail=?, finished=unixepoch() WHERE id=?",
                              (status, detail, task["id"]))
         self.progress.finish(status)
+        if status == "done" and task["kind"] == "scan" and (task["dry"] or test_at_start):
+            try:
+                shutil.rmtree(self.checkpoint_root / str(task["id"]))
+            except FileNotFoundError:
+                pass
+            except OSError:
+                LOG.warning("Não foi possível limpar o checkpoint concluído da tarefa %s.", task["id"])
         return True
 
     def record(self, root, path, category, reason, evidence=None):
@@ -486,6 +495,30 @@ class Organizer:
             db.execute("""INSERT INTO settings(name,value) VALUES ('scan_workers',?)
                           ON CONFLICT(name) DO UPDATE SET value=excluded.value""", (str(workers),))
 
+    def scan_stamp(self, root, relative):
+        try:
+            with media.regular(root, relative) as handle:
+                return json.dumps(media.fingerprint(handle))
+        except (OSError, ValueError):
+            return None
+
+    def checkpoint_action(self, action, root, relative, stamp):
+        if action:
+            action()
+        if stamp is not None:
+            self.write_statement("""INSERT INTO test_checkpoint(source,path,stamp) VALUES (?,?,?)
+                                 ON CONFLICT(source,path) DO UPDATE SET stamp=excluded.stamp""",
+                                 (str(root), str(relative), stamp))
+
+    def prune_checkpoint(self, paths):
+        if not paths:
+            return
+        def prune():
+            with self.db() as db:
+                db.executemany("DELETE FROM test_checkpoint WHERE source=? AND path=?", paths)
+                db.executemany("DELETE FROM downloads WHERE source=? AND path=?", paths)
+        self.run_write(prune)
+
     def scan(self, dry=False, *, refresh_inventory=True, workers=None):
         workers = self.scan_workers() if workers is None else workers
         self.progress.update(workers=workers)
@@ -495,22 +528,49 @@ class Organizer:
         torrents = self.torrents.fetch() if self.torrents else None
         prepare = partial(self.prepare_scan_file, dry=dry or self.dry, torrents=torrents)
         files = self.enumerate_files(self.sources, "count_sources")
-        self.progress.phase("scanning", len(files))
+        checkpoints = {}
+        reused = 0
+        total = len(files)
+        if self.simulation:
+            self.progress.phase("checking_checkpoint")
+            checkpoints = {(row["source"], row["path"]): row["stamp"]
+                           for row in self.rows("SELECT source,path,stamp FROM test_checkpoint")}
+            if checkpoints:
+                pending_files = []
+                stale = set(checkpoints)
+                for root, path in files:
+                    key = str(root), str(path)
+                    if key in checkpoints and self.scan_stamp(root, path) == checkpoints[key]:
+                        stale.remove(key)
+                        reused += 1
+                    else:
+                        pending_files.append((root, path))
+                self.prune_checkpoint(stale)
+                files = pending_files
+        self.progress.phase("scanning", total)
+        self.progress.update(done=reused, reused=reused)
         # Keep only one bounded window in flight and apply decisions in traversal order.
         if files:
             self.progress.update(path=str(files[0][1]))
         pending = deque()
         writes = deque()
+
+        def submit(pool, root, path):
+            stamp = self.scan_stamp(root, path) if self.simulation else None
+            return root, path, stamp, pool.submit(prepare, root, path)
+
         try:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="anime-scan") as pool:
                 remaining = iter(files)
                 for _, (root, path) in zip(range(workers), remaining):
-                    pending.append((path, pool.submit(prepare, root, path)))
-                done = 0
+                    pending.append(submit(pool, root, path))
+                done = reused
                 while pending:
-                    path, future = pending.popleft()
+                    root, path, stamp, future = pending.popleft()
                     self.progress.update(path=str(path))
                     action = future.result()
+                    if self.simulation and action:
+                        action = partial(self.checkpoint_action, action, root, path, stamp)
                     if action:
                         writes.append(self.submit_write(action))
                     if len(writes) >= 256:
@@ -520,7 +580,7 @@ class Organizer:
                     following = next(remaining, None)
                     if following:
                         root, path = following
-                        pending.append((path, pool.submit(prepare, root, path)))
+                        pending.append(submit(pool, root, path))
         finally:
             # A FIFO barrier also waits for cache updates submitted by analysis workers.
             self.run_write(lambda: None)
@@ -574,22 +634,27 @@ class Organizer:
     def simulate(self, task):
         workers = self.scan_workers()
         self.progress.update(workers=workers)
-        # Inventory is read-only with respect to media and remains available to the live dashboard.
-        self.inventory()
-        # The analysis may reuse rules, but temporary rows never become live approvals.
-        with TemporaryDirectory(dir=self.temporary, prefix="anime-test-") as temporary:
-            simulation = copy(self)
-            simulation.database = Path(temporary) / "analysis.sqlite3"
-            simulation.simulation = True
+        checkpoint = self.checkpoint_root / str(task)
+        ready = checkpoint / "ready-v1"
+        simulation = copy(self)
+        simulation.database = checkpoint / "analysis.sqlite3"
+        simulation.simulation = True
+        if not ready.is_file():
+            self.inventory()
+            checkpoint.mkdir(parents=True, exist_ok=True)
             self.run_write(partial(self.prepare_simulation_database, simulation))
-            simulation.scan(dry=True, refresh_inventory=False, workers=workers)
-            self.progress.phase("writing_report")
-            self.publish_simulation_report(simulation, task)
+            media.publish(self.database.parent, (self.checkpoint_root.name, checkpoint.name, ready.name),
+                          lambda handle: handle.write(b"1"), replace=True)
+        simulation.scan(dry=True, refresh_inventory=False, workers=workers)
+        self.progress.phase("writing_report")
+        self.publish_simulation_report(simulation, task)
 
     def prepare_simulation_database(self, simulation):
         with self.db() as original, simulation.db() as snapshot:
             original.backup(snapshot)
             snapshot.execute("DELETE FROM downloads")
+            snapshot.execute("""CREATE TABLE IF NOT EXISTS test_checkpoint (
+                             source TEXT NOT NULL, path TEXT NOT NULL, stamp TEXT NOT NULL, PRIMARY KEY(source,path))""")
 
     @serialized_write
     def publish_simulation_report(self, simulation, task):
@@ -792,8 +857,10 @@ class Organizer:
                 "SELECT * FROM file_analysis WHERE source=? AND path=? AND fingerprint=?",
                 (source, str(path), fingerprint),
             ).fetchone()
-        queued = [entry for _, entry in self.deferred_entries(self.deferred_directory(source, path).glob("*.json"))
-                  if entry["fingerprint"] == fingerprint]
+        queued = []
+        if saved is None or saved["inputs"] != inputs:
+            queued = [entry for _, entry in self.deferred_entries(self.deferred_directory(source, path).glob("*.json"))
+                      if entry["fingerprint"] == fingerprint]
         if queued:
             latest = max(queued, key=lambda entry: entry["saved_ns"])
             if saved is None or latest["saved_ns"] > saved["saved_ns"]:

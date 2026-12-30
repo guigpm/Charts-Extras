@@ -133,6 +133,37 @@ class OrganizerTest(unittest.TestCase):
             probe.assert_called_once()
         self.assertEqual(len(resumed.rows("SELECT DISTINCT sha256 FROM file_analysis")), 2)
 
+    def test_test_checkpoint_resumes_without_rewalking_inventory_or_reprocessing_files(self):
+        app = self.organizer()
+        app.set_scan_workers(1)
+        changed = self.source / "Anime S01E02.mkv"
+        changed.write_bytes(b"old media")
+        pending = self.source / "Anime S01E03.mkv"
+        pending.write_bytes(b"pending media")
+        task = app.enqueue("scan")
+        with patch("anime_organizer.media.inspect", side_effect=[[], [], KeyboardInterrupt]):
+            with self.assertRaises(KeyboardInterrupt):
+                app.step()
+        checkpoint = app.checkpoint_root / str(task)
+        self.assertTrue((checkpoint / "ready-v1").is_file())
+        changed.write_bytes(b"new media with a different size")
+
+        restarted = self.organizer()
+        observed = []
+        prepare = restarted.prepare_scan_file.__func__
+
+        def track(instance, root, path, **options):
+            observed.append((path.name, instance.progress.snapshot()["reused"]))
+            return prepare(instance, root, path, **options)
+
+        with patch.object(Organizer, "prepare_scan_file", track):
+            with patch.object(restarted, "inventory", side_effect=AssertionError("inventory was rebuilt")):
+                restarted.step()
+        self.assertEqual(observed, [(changed.name, 1), (pending.name, 1)])
+        self.assertEqual({row["path"] for row in restarted.simulation_report()["items"]},
+                         {self.original.name, changed.name, pending.name})
+        self.assertFalse(checkpoint.exists())
+
     def test_workers_overlap_and_setting_is_persistent(self):
         app = self.organizer()
         (self.source / "Z Anime S01E02.mkv").write_bytes(b"second synthetic media")
