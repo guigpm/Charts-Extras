@@ -1,11 +1,11 @@
 """Persistent scanner, review queue and library publisher."""
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import copy
 from datetime import date
 from dataclasses import dataclass
-from functools import partial
+from functools import partial, wraps
 from hashlib import sha256
 import json
 import logging
@@ -16,7 +16,7 @@ import stat
 import subprocess
 from tempfile import TemporaryDirectory
 import time
-from threading import Lock
+from threading import Lock, local
 
 from . import archive, media, triage
 
@@ -30,6 +30,13 @@ LOG = logging.getLogger(__name__)
 
 def sqlite_busy(error):
     return (getattr(error, "sqlite_errorcode", 0) & 0xff) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+
+def serialized_write(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        return self.run_write(partial(method, self, *args, **kwargs))
+    return wrapped
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -143,6 +150,8 @@ class Organizer:
                  similarity_weight=0.92, archive_formats="", archive_bytes=16 * 1024**3,
                  archive_reserve=2 * 1024**3, archive_timeout=120, temporary="/tmp", torrents=None):
         self.progress = TaskProgress()
+        self.writer = None
+        self.writer_context = local()
         self.database = Path(data) / "organizer.sqlite3"
         self.analysis_database = self.database
         self.deferred_root = self.database.parent / "pending-analysis"
@@ -213,6 +222,39 @@ class Organizer:
                 db.execute("UPDATE tasks SET dry=1 WHERE kind='scan' AND status='queued'")
 
     @contextmanager
+    def writer_service(self):
+        def initialize():
+            self.writer_context.active = True
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="anime-db", initializer=initialize) as writer:
+            self.writer = writer
+            try:
+                yield
+            finally:
+                writer.shutdown()
+                self.writer = None
+
+    def submit_write(self, operation):
+        if self.writer is not None and not getattr(self.writer_context, "active", False):
+            return self.writer.submit(operation)
+        result = Future()
+        try:
+            result.set_result(operation())
+        except BaseException as error:
+            result.set_exception(error)
+        return result
+
+    def run_write(self, operation):
+        return self.submit_write(operation).result()
+
+    def background_write(self, operation):
+        def report(future):
+            error = future.exception()
+            if error is not None:
+                LOG.error("Falha em gravação assíncrona do Anime Organizer", exc_info=error)
+        self.submit_write(operation).add_done_callback(report)
+
+    @contextmanager
     def db(self, database=None, *, timeout=15):
         db = sqlite3.connect(database or self.database, timeout=timeout)
         db.row_factory = sqlite3.Row
@@ -222,6 +264,7 @@ class Organizer:
         finally:
             db.close()
 
+    @serialized_write
     def write_statement(self, sql, parameters, *, database=None, attempts=WRITE_ATTEMPTS):
         for attempt in range(attempts):
             try:
@@ -254,7 +297,24 @@ class Organizer:
         payload = json.dumps(entry).encode()
         media.publish(self.deferred_root.parent, (self.deferred_root.name, directory.name, filename),
                       lambda handle: handle.write(payload), replace=True)
-        LOG.warning("SQLite ocupado. Resultado de análise adiado: %s", entry["sha256"])
+        return directory / filename
+
+    def persist_spooled_analysis(self, item, entry):
+        try:
+            self.save_analysis(entry)
+        except sqlite3.OperationalError as error:
+            if not sqlite_busy(error):
+                raise
+            LOG.warning("SQLite ocupado. Resultado de análise adiado: %s", entry["sha256"])
+            return
+        self.remove_deferred(item)
+
+    def remove_deferred(self, item):
+        item.unlink(missing_ok=True)
+        try:
+            item.parent.rmdir()
+        except OSError:
+            pass
 
     def deferred_entries(self, paths):
         for item in paths:
@@ -270,6 +330,7 @@ class Organizer:
                 continue
             yield item, entry
 
+    @serialized_write
     def replay_deferred_analysis(self):
         for item, entry in self.deferred_entries(self.deferred_root.glob("*/*.json")):
             root = Path(entry["source"])
@@ -289,11 +350,7 @@ class Organizer:
                     if sqlite_busy(error):
                         return
                     raise
-            item.unlink(missing_ok=True)
-            try:
-                item.parent.rmdir()
-            except OSError:
-                pass
+            self.remove_deferred(item)
             return
 
     def rows(self, sql, args=()):
@@ -311,6 +368,7 @@ class Organizer:
         with self.db() as db:
             return self.test_mode(db)
 
+    @serialized_write
     def set_test_mode(self, enabled):
         with self.db() as db:
             db.execute("PRAGMA busy_timeout=0")
@@ -332,6 +390,7 @@ class Organizer:
                           ON CONFLICT(name) DO UPDATE SET value=excluded.value""",
                        ("true" if enabled else "false",))
 
+    @serialized_write
     def enqueue(self, kind, dry=False):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -342,7 +401,8 @@ class Organizer:
                 return pending["id"]
             return db.execute("INSERT INTO tasks(kind,dry) VALUES (?,?)", (kind, dry)).lastrowid
 
-    def step(self):
+    @serialized_write
+    def claim_task(self):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             task = db.execute("SELECT * FROM tasks WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
@@ -350,6 +410,13 @@ class Organizer:
                 return
             test_at_start = self.test_mode(db)
             db.execute("UPDATE tasks SET status='running', started=coalesce(started,unixepoch()) WHERE id=?", (task["id"],))
+        return task, test_at_start
+
+    def step(self):
+        claimed = self.claim_task()
+        if claimed is None:
+            return
+        task, test_at_start = claimed
         self.progress.start(task)
         status, detail = "done", None
         try:
@@ -367,8 +434,8 @@ class Organizer:
         except (OSError, ValueError, sqlite3.Error) as error:
             LOG.exception("Falha na tarefa %s do Anime Organizer", task["id"])
             status, detail = "failed", type(error).__name__
-        with self.db() as db:
-            db.execute("UPDATE tasks SET status=?, detail=?, finished=unixepoch() WHERE id=?", (status, detail, task["id"]))
+        self.write_statement("UPDATE tasks SET status=?, detail=?, finished=unixepoch() WHERE id=?",
+                             (status, detail, task["id"]))
         self.progress.finish(status)
         return True
 
@@ -379,6 +446,7 @@ class Organizer:
                              updated=unixepoch()""",
                              (str(root), str(path), category, reason, json.dumps(evidence or {})))
 
+    @serialized_write
     def classify_content(self, source, path, category):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -410,6 +478,7 @@ class Organizer:
             row = db.execute("SELECT value FROM settings WHERE name='scan_workers'").fetchone()
         return int(row["value"]) if row else DEFAULT_SCAN_WORKERS
 
+    @serialized_write
     def set_scan_workers(self, workers):
         if not 1 <= workers <= MAX_SCAN_WORKERS:
             raise ValueError("Invalid scan worker count")
@@ -431,23 +500,32 @@ class Organizer:
         if files:
             self.progress.update(path=str(files[0][1]))
         pending = deque()
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="anime-scan") as pool:
-            remaining = iter(files)
-            for _, (root, path) in zip(range(workers), remaining):
-                pending.append((path, pool.submit(prepare, root, path)))
-            done = 0
-            while pending:
-                path, future = pending.popleft()
-                self.progress.update(path=str(path))
-                action = future.result()
-                if action:
-                    action()
-                done += 1
-                self.progress.update(done=done)
-                following = next(remaining, None)
-                if following:
-                    root, path = following
+        writes = deque()
+        try:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="anime-scan") as pool:
+                remaining = iter(files)
+                for _, (root, path) in zip(range(workers), remaining):
                     pending.append((path, pool.submit(prepare, root, path)))
+                done = 0
+                while pending:
+                    path, future = pending.popleft()
+                    self.progress.update(path=str(path))
+                    action = future.result()
+                    if action:
+                        writes.append(self.submit_write(action))
+                    if len(writes) >= 256:
+                        writes.popleft().result()
+                    done += 1
+                    self.progress.update(done=done)
+                    following = next(remaining, None)
+                    if following:
+                        root, path = following
+                        pending.append((path, pool.submit(prepare, root, path)))
+        finally:
+            # A FIFO barrier also waits for cache updates submitted by analysis workers.
+            self.run_write(lambda: None)
+        for write in writes:
+            write.result()
 
     def record_blocked(self, root, path, category, reason, context):
         self.record(root, path, category, reason, context)
@@ -503,20 +581,27 @@ class Organizer:
             simulation = copy(self)
             simulation.database = Path(temporary) / "analysis.sqlite3"
             simulation.simulation = True
-            with self.db() as original, simulation.db() as snapshot:
-                original.backup(snapshot)
-                snapshot.execute("DELETE FROM downloads")
+            self.run_write(partial(self.prepare_simulation_database, simulation))
             simulation.scan(dry=True, refresh_inventory=False, workers=workers)
             self.progress.phase("writing_report")
-            with simulation.db() as snapshot, self.db() as actual:
-                actual.execute("DELETE FROM simulation_results WHERE task=?", (task,))
-                actual.executemany("""INSERT INTO simulation_results
-                                   (task,source,path,category,status,reason,destination,bytes)
-                                   VALUES (?,?,?,?,?,?,?,?)""",
-                                   simulation.predictions(task, snapshot))
-                actual.execute("""DELETE FROM simulation_results WHERE task NOT IN
-                                  (SELECT id FROM tasks WHERE kind='scan' AND dry=1
-                                   AND (status='done' OR id=?) ORDER BY id DESC LIMIT 5)""", (task,))
+            self.publish_simulation_report(simulation, task)
+
+    def prepare_simulation_database(self, simulation):
+        with self.db() as original, simulation.db() as snapshot:
+            original.backup(snapshot)
+            snapshot.execute("DELETE FROM downloads")
+
+    @serialized_write
+    def publish_simulation_report(self, simulation, task):
+        with simulation.db() as snapshot, self.db() as actual:
+            actual.execute("DELETE FROM simulation_results WHERE task=?", (task,))
+            actual.executemany("""INSERT INTO simulation_results
+                               (task,source,path,category,status,reason,destination,bytes)
+                               VALUES (?,?,?,?,?,?,?,?)""",
+                               simulation.predictions(task, snapshot))
+            actual.execute("""DELETE FROM simulation_results WHERE task NOT IN
+                              (SELECT id FROM tasks WHERE kind='scan' AND dry=1
+                               AND (status='done' OR id=?) ORDER BY id DESC LIMIT 5)""", (task,))
 
     def predictions(self, task, db):
         claimed = set()
@@ -578,7 +663,7 @@ class Organizer:
             return {"task": dict(tasks), "summary": [dict(row) for row in summary], "items": [dict(row) for row in items]}
 
     def inventory(self):
-        observed = set()
+        entries = []
         failures = []
         for root, relative in self.walk_files([self.library], "inventory", suffixes=self.videos, onerror=failures.append):
             try:
@@ -587,17 +672,20 @@ class Organizer:
             except (ValueError, OSError):
                 continue
             _, group, parsed = triage.media_name(relative)
-            observed.add(str(relative))
-            with self.db() as db:
-                db.execute("""INSERT INTO inventory(path, fingerprint, title_key, release_group, metadata)
+            entries.append((str(relative), marker, triage.normalized(parsed.get("title") or relative.stem),
+                            group, json.dumps(parsed)))
+        self.publish_inventory(entries, complete=not failures)
+
+    @serialized_write
+    def publish_inventory(self, entries, *, complete):
+        with self.db() as db:
+            db.executemany("""INSERT INTO inventory(path,fingerprint,title_key,release_group,metadata)
                               VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET
                               fingerprint=excluded.fingerprint,sha256=NULL,title_key=excluded.title_key,
                               release_group=excluded.release_group,metadata=excluded.metadata
-                              WHERE excluded.fingerprint != inventory.fingerprint""",
-                           (str(relative), marker, triage.normalized(parsed.get("title") or relative.stem),
-                            group, json.dumps(parsed)))
-        if not failures:
-            with self.db() as db:
+                              WHERE excluded.fingerprint != inventory.fingerprint""", entries)
+            if complete:
+                observed = {entry[0] for entry in entries}
                 db.executemany("DELETE FROM inventory WHERE path=?",
                                [(row[0],) for row in db.execute("SELECT path FROM inventory") if row[0] not in observed])
 
@@ -612,6 +700,7 @@ class Organizer:
                 rows = self.rows("SELECT id,path FROM inventory WHERE instr(title_key,?)>0 LIMIT 1000", (token,))
         return rows
 
+    @serialized_write
     def block_pending(self, root, path):
         prefix = str(path) + " :: "
         with self.db() as db:
@@ -674,9 +763,9 @@ class Organizer:
                             known = media.checksum(handle)
                         if media.fingerprint(handle) != marker:
                             continue
-                        with self.db(self.analysis_database) as db:
-                            db.execute("UPDATE inventory SET sha256=? WHERE path=? AND fingerprint=?",
-                                       (known, row["path"], row["fingerprint"]))
+                        self.background_write(partial(
+                            self.write_statement, "UPDATE inventory SET sha256=? WHERE path=? AND fingerprint=?",
+                            (known, row["path"], row["fingerprint"]), database=self.analysis_database))
                     if known == digest:
                         return row["path"]
             except (OSError, ValueError):
@@ -723,6 +812,13 @@ class Organizer:
                 and media.fingerprint(handle) == actual and (not inputs or probe_inputs() == inputs)):
             result = dict(source=source, path=str(path), fingerprint=fingerprint, inputs=inputs,
                           sha256=digest, evidence=json.dumps(evidence), tested=int(dry), saved_ns=time.time_ns())
+            if self.writer is not None:
+                try:
+                    item = self.defer_analysis(result)
+                except OSError as error:
+                    raise sqlite3.OperationalError("Could not persist queued analysis") from error
+                self.background_write(partial(self.persist_spooled_analysis, item, result))
+                return evidence, match
             try:
                 self.save_analysis(result)
             except sqlite3.OperationalError as error:
@@ -777,6 +873,7 @@ class Organizer:
             return
         return partial(self.finish_inspection, source, path, dry, packed, display, mark, actual[2], evidence, context)
 
+    @serialized_write
     def finish_inspection(self, source, path, dry, packed, display, mark, size, evidence, context):
         manual = self.content_decision(source, display)
         if manual and manual not in triage.ANIME:
@@ -858,6 +955,7 @@ class Organizer:
                     marker = media.fingerprint(extracted)
                 yield work, member, marker, True
 
+    @serialized_write
     def audit(self, identity, event, detail):
         with self.db() as db:
             db.execute("INSERT INTO history(file,event,detail) VALUES (?,?,?)",
@@ -948,6 +1046,7 @@ class Organizer:
             exists = False
         return {"destination": str(placement.destination), "exists": exists}
 
+    @serialized_write
     def approve(self, identity, decision):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1049,6 +1148,7 @@ class Organizer:
                       decision=excluded.decision, origin=excluded.origin, priority=excluded.priority,
                       updated=unixepoch(), active=1""", (pattern, json.dumps(decision), identity, priority))
 
+    @serialized_write
     def export(self):
         self.progress.phase("exporting")
         with self.db() as db:

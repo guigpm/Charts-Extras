@@ -1,5 +1,6 @@
 """Authenticated administration API and single persistent worker."""
 from contextlib import asynccontextmanager
+from functools import partial, wraps
 from hashlib import sha256
 from pathlib import Path
 import hmac
@@ -148,17 +149,18 @@ def create_app(organizer=None, credentials=None, start_worker=True):
                     logging.getLogger(__name__).exception("Falha no processamento da fila do Anime Organizer.")
                 stop.wait(1)
 
-        runner = Thread(target=worker, daemon=True)
-        if start_worker:
-            if state.dry:
-                state.enqueue("scan", dry=True)
-            runner.start()
-        try:
-            yield
-        finally:
-            stop.set()
-            if runner.is_alive():
-                runner.join(timeout=5)
+        with state.writer_service():
+            runner = Thread(target=worker, daemon=True)
+            if start_worker:
+                if state.dry:
+                    state.enqueue("scan", dry=True)
+                runner.start()
+            try:
+                yield
+            finally:
+                stop.set()
+                if runner.is_alive():
+                    runner.join(timeout=5)
 
     app = FastAPI(title="Mattioli Anime Organizer", lifespan=lifespan, docs_url=None, openapi_url=None)
 
@@ -182,6 +184,13 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         if state.dry:
             raise HTTPException(409, "TESTE ativo. O modo operacional está bloqueado.")
         return state
+
+    def write_route(endpoint):
+        @wraps(endpoint)
+        def wrapped(**arguments):
+            state = arguments["state"]
+            return state.run_write(partial(endpoint, **arguments))
+        return wrapped
 
     app.mount("/assets", StaticFiles(directory=UI.with_name("assets")), name="assets")
 
@@ -296,6 +305,7 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         return {"priority": metadata_priority(state), "providers": request.app.state.metadata.available()}
 
     @app.post("/api/metadata/settings")
+    @write_route
     def save_metadata_settings(settings: MetadataPriority, state: Organizer = Depends(auth)):
         priority = settings.model_dump()
         if any(len(names) != len(set(names)) for names in priority.values()):
@@ -340,7 +350,9 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         return {"id": state.enqueue("scan", dry=True) if state.dry else state.enqueue("inventory")}
 
     @app.post("/api/approvals/{identity}/reprocess", status_code=202)
+    @write_route
     def reprocess(identity: int, state: Organizer = Depends(operational)):
+        operational(state)
         with state.db() as db:
             result = db.execute("UPDATE files SET status='blocked' WHERE id=? AND status IN ('ignored','blocked','pending')", (identity,))
             if not result.rowcount:
@@ -357,7 +369,9 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         return state.rows("SELECT * FROM rules ORDER BY pattern LIMIT 500")
 
     @app.post("/api/rules")
+    @write_route
     def change_rule(update: RuleUpdate, state: Organizer = Depends(operational)):
+        operational(state)
         pattern = update.pattern.strip().casefold()
         if not pattern:
             raise HTTPException(400, "Enter a rule condition")
@@ -458,7 +472,9 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             raise HTTPException(503, "AI unavailable or suggestion inconclusive") from error
 
     @app.post("/api/approvals/{identity}/reject")
+    @write_route
     def reject(identity: int, classification: Classification, state: Organizer = Depends(operational)):
+        operational(state)
         with state.db() as db:
             row = db.execute("SELECT source,path FROM files WHERE id=? AND status='pending'", (identity,)).fetchone()
             if not row:

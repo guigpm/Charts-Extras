@@ -1,11 +1,12 @@
 import json
 import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock
 import unittest
 import zipfile
 import tarfile
@@ -288,6 +289,41 @@ class OrganizerTest(unittest.TestCase):
         self.assertFalse(queued[0].exists())
         self.assertEqual(app.rows("SELECT sha256,tested FROM file_analysis"),
                          [{"sha256": queued[0].stem, "tested": 1}])
+
+    def test_analyses_keep_running_while_single_writer_is_stalled(self):
+        app = self.organizer()
+        for episode in range(2, 7):
+            (self.source / f"Anime S01E{episode:02}.mkv").write_bytes(bytes([episode]) * 20)
+        release_writer = Event()
+        analyzed = Event()
+        count = 0
+        lock = Lock()
+
+        def spool(entry):
+            nonlocal count
+            item = original_spool(entry)
+            with lock:
+                count += 1
+                if count == 6:
+                    analyzed.set()
+            return item
+
+        original_spool = app.defer_analysis
+        with app.writer_service(), ThreadPoolExecutor(max_workers=1) as coordinator:
+            app.submit_write(lambda: release_writer.wait(timeout=10))
+            with patch.object(app, "defer_analysis", side_effect=spool):
+                scan = coordinator.submit(app.scan, dry=True, refresh_inventory=False, workers=4)
+                try:
+                    self.assertTrue(analyzed.wait(timeout=5))
+                    self.assertEqual(len(list(app.deferred_root.glob("*/*.json"))), 6)
+                    self.assertEqual(app.rows("SELECT * FROM file_analysis"), [])
+                    self.assertFalse(scan.done())
+                finally:
+                    release_writer.set()
+                scan.result(timeout=5)
+        self.assertEqual(len(app.rows("SELECT * FROM file_analysis")), 6)
+        self.assertEqual(len(app.rows("SELECT * FROM downloads")), 6)
+        self.assertFalse(list(app.deferred_root.glob("*/*.json")))
 
     def test_sqlite_contention_returns_json_503(self):
         app = self.organizer()

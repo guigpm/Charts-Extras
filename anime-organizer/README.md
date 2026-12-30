@@ -144,3 +144,18 @@ pode reaproveitar a análise pendente antes de sua importação. O nome usa
 o hash do vídeo e a pasta distingue origens e caminhos de cópias iguais.
 A fila guarda o resultado de análise, sem reproduzir aprovações, cópias,
 exportações ou transações com outras alterações relacionadas.
+
+## Gravadora dedicada
+
+Em execução pelo servidor, um pool de N threads lê e analisa vídeos e
+uma thread adicional serializa as alterações do SQLite. As análises
+gravam um arquivo pendente em Data e passam à próxima mídia sem
+aguardar o commit. A confirmação do relatório espera a gravadora.
+O coordenador limita a 256 as finalizações de arquivos em trânsito.
+
+Análises têm fila persistente. Classificações, inventário e pedidos
+administrativos passam pela gravadora em memória. A API aguarda o
+resultado de transações que precisam confirmar o commit antes de
+responder. Aprovações e exportações preservam as transações atuais,
+que podem ocupar a gravadora enquanto publicam arquivos. Elas não
+são reexecutadas automaticamente após reinício.
