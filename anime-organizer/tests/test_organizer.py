@@ -223,6 +223,30 @@ class OrganizerTest(unittest.TestCase):
         self.assertEqual(len(restarted.simulation_report()["items"]), 2)
         self.assertEqual(restarted.rows("SELECT * FROM files"), [])
 
+    def test_queued_task_can_be_cancelled_without_discarding_history(self):
+        app = self.organizer()
+        app.enqueue("scan")
+        app.step()
+        previous = app.simulation_report()["task"]["id"]
+        queued = app.enqueue("scan")
+        credentials = ("admin", "test-only-credential")
+        route = f"/api/tasks/{queued}/cancel"
+        with TestClient(create_app(app, credentials, False)) as client:
+            self.assertEqual(client.post(route, json={}).status_code, 401)
+            self.assertEqual(client.post(route, auth=credentials, json={}).json(),
+                             {"id": queued, "status": "cancelled"})
+            self.assertEqual(client.post(route, auth=credentials, json={}).status_code, 200)
+            self.assertEqual(client.get("/api/tasks?active=true", auth=credentials).json(), [])
+            self.assertIsNone(app.claim_task())
+            self.assertEqual(app.simulation_report()["task"]["id"], previous)
+            history = client.get("/api/tasks/history?q=cancelada", auth=credentials).json()
+            self.assertEqual([row["id"] for row in history], [queued])
+            later = app.enqueue("scan")
+            self.assertNotEqual(later, queued)
+            self.assertEqual(app.claim_task()[0]["id"], later)
+            self.assertEqual(client.post(f"/api/tasks/{later}/cancel", auth=credentials, json={}).status_code, 409)
+            self.assertEqual(client.post("/api/tasks/9999/cancel", auth=credentials, json={}).status_code, 404)
+
     def test_ignored_source_directories_are_saved_and_pruned_in_both_modes(self):
         app = self.organizer()
         for folder in (self.source / "group" / "INCOMPLETE" / "nested",

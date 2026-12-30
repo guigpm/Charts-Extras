@@ -255,7 +255,7 @@ async function refresh() {
   byId('status').textContent = (status.dry_run ? 'TESTE ativo · sem cópias'  : 'Gravação habilitada') + (counts ? ' · ' + counts : '');
   byId('sync').hidden = !status.rag;
   const sections = [
-    ['approvals','/api/approvals'], ['library','/api/animes'], ['tasks','/api/tasks'],
+    ['approvals','/api/approvals'], ['library','/api/animes'], ['tasks','/api/tasks?active=true'],
     ['downloads','/api/downloads'], ['inventory','/api/inventory'], ['rules','/api/rules'],
     ['content-decisions','/api/content-decisions']
   ];
@@ -398,7 +398,7 @@ async function refresh() {
     remove.onclick = () => { if (confirm('Excluir esta regra?')) act('/api/rules',{pattern:rule.pattern,action:'delete'}); };
   }
   for (const row of library) element('p',row.destination,byId('library'));
-  for (const task of tasks.filter(row => ['queued','running'].includes(row.status))) element('p','#'+task.id+' · '+(jobKinds[task.kind] || task.kind)+' · '+(jobStates[task.status] || task.status),byId('tasks'));
+  if (results[3].status === 'fulfilled') renderQueue(tasks);
   results.forEach((result, index) => {
     if (result.status === 'rejected') {
       element('p', result.reason.message, byId(sections[index][0])).className = 'text-body-secondary';
@@ -447,7 +447,39 @@ async function loadSimulation(append=false) {
 }
 byId('simulation-more').onclick = () => loadSimulation(true).catch(error => byId('notice').textContent = error.message);
 const jobKinds = {scan:'Varredura', inventory:'Inventário', export:'Exportação'};
-const jobStates = {queued:'Na fila', running:'Em andamento', done:'Concluído', failed:'Falhou', skipped:'Ignorado'};
+const jobStates = {queued:'Na fila', running:'Em andamento', done:'Concluído', failed:'Falhou', skipped:'Ignorado', cancelled:'Cancelada'};
+
+function renderQueue(tasks) {
+  const list = byId('tasks');
+  list.replaceChildren();
+  if (!tasks.length) element('p', 'Nenhuma tarefa na fila.', list).className = 'text-body-secondary mb-0';
+  for (const task of tasks) {
+    const row = element('div', '', list);
+    row.className = 'd-flex flex-wrap align-items-center justify-content-between gap-2 py-2';
+    const name = task.dry ? 'Teste' : jobKinds[task.kind] || task.kind;
+    element('span', '#' + task.id + ' · ' + name + ' · ' + (jobStates[task.status] || task.status), row);
+    if (task.status !== 'queued') continue;
+    const cancel = element('button', 'Remover da fila', row);
+    cancel.type = 'button';
+    cancel.setAttribute('aria-label', 'Remover tarefa #' + task.id + ' da fila');
+    cancel.onclick = async () => {
+      cancel.disabled = true;
+      try {
+        await api('/api/tasks/' + task.id + '/cancel', {});
+        row.remove();
+        byId('notice').textContent = 'Tarefa #' + task.id + ' removida da fila.';
+        await Promise.all([refreshQueue(), loadHistory(), loadSimulation()]);
+      } catch (error) {
+        byId('notice').textContent = error.message;
+        try { await refreshQueue(); } catch { cancel.disabled = false; }
+      }
+    };
+  }
+}
+
+async function refreshQueue() {
+  renderQueue(await api('/api/tasks?active=true'));
+}
 const phases = {preparing:'Preparando', count_library:'Contando arquivos da biblioteca', inventory:'Inventariando biblioteca',
   torrent_status:'Consultando torrents', count_sources:'Contando arquivos nas origens', scanning:'Analisando arquivos',
   checking_checkpoint:'Conferindo ponto de retomada', writing_report:'Gerando o resultado esperado', exporting:'Exportando Markdown'};
@@ -552,9 +584,7 @@ async function refreshProgress() {
     if (task && !running && lastFinished !== task.id) {
       lastFinished = task.id;
       await Promise.all([loadHistory(), loadAnalysis(), loadSimulation()]);
-      const tasks = await api('/api/tasks');
-      byId('tasks').replaceChildren();
-      for (const row of tasks.filter(row => ['queued','running'].includes(row.status))) element('p','#'+row.id+' · '+(jobKinds[row.kind] || row.kind)+' · '+(jobStates[row.status] || row.status),byId('tasks'));
+      await refreshQueue();
     }
   } catch(error) {
     byId('job-phase').textContent = 'Não foi possível consultar o progresso.';

@@ -202,3 +202,7 @@ um nome de pasta por linha. A comparação usa o nome inteiro e ignora
 maiúsculas e minúsculas. A exclusão vale em qualquer nível das origens,
 inclui as subpastas e se aplica à próxima varredura ou retomada.
 A lista vazia desativa as exclusões configuradas.
+
+Em **Acompanhamento → Fila**, use **Remover da fila** para cancelar
+uma tarefa pendente. O histórico registra o cancelamento. Tarefas
+em execução continuam até terminar.

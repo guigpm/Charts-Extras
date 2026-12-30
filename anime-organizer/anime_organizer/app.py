@@ -275,8 +275,19 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         return state.progress.snapshot()
 
     @app.get("/api/tasks")
-    def tasks(state: Organizer = Depends(auth)):
+    def tasks(active: bool = False, state: Organizer = Depends(auth)):
+        if active:
+            return state.rows("SELECT * FROM tasks WHERE status IN ('queued','running') ORDER BY id")
         return state.rows("SELECT * FROM tasks ORDER BY id DESC LIMIT 100")
+
+    @app.post("/api/tasks/{identity}/cancel")
+    def cancel_task(identity: int, state: Organizer = Depends(auth)):
+        cancelled = state.cancel_queued_task(identity)
+        if cancelled is None:
+            raise HTTPException(404, "Tarefa não encontrada.")
+        if not cancelled:
+            raise HTTPException(409, "A tarefa já saiu da fila e não pode ser cancelada.")
+        return {"id": identity, "status": "cancelled"}
 
     @app.get("/api/tasks/history")
     def task_history(q: str = "", offset: int = 0, state: Organizer = Depends(auth)):
@@ -287,7 +298,7 @@ def create_app(organizer=None, credentials=None, start_worker=True):
                              ELSE 'exportação' END || ' ' ||
                              CASE status WHEN 'done' THEN 'concluído' WHEN 'failed' THEN 'falhou'
                              WHEN 'running' THEN 'em andamento' WHEN 'queued' THEN 'na fila'
-                             ELSE 'ignorado' END || ' ' ||
+                             WHEN 'cancelled' THEN 'cancelada' ELSE 'ignorado' END || ' ' ||
                              CASE WHEN dry THEN 'teste' ELSE '' END || ' ' || coalesce(detail,'')),?) > 0
                              OR ?='' ORDER BY id DESC LIMIT 51 OFFSET ?""", (q.strip().lower(), q.strip(), max(0, offset)))
 

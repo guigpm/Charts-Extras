@@ -413,6 +413,18 @@ class Organizer:
             return db.execute("INSERT INTO tasks(kind,dry) VALUES (?,?)", (kind, dry)).lastrowid
 
     @serialized_write
+    def cancel_queued_task(self, identity):
+        with self.db() as db:
+            result = db.execute("""UPDATE tasks SET status='cancelled', finished=unixepoch()
+                                 WHERE id=? AND status='queued'""", (identity,))
+            if result.rowcount:
+                return True
+            row = db.execute("SELECT status FROM tasks WHERE id=?", (identity,)).fetchone()
+            if row is None:
+                return None
+            return row["status"] == "cancelled"
+
+    @serialized_write
     def claim_task(self):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -755,7 +767,7 @@ class Organizer:
 
     def simulation_report(self, offset=0):
         with self.db() as db:
-            tasks = db.execute("""SELECT id,status,detail FROM tasks WHERE kind='scan' AND dry=1
+            tasks = db.execute("""SELECT id,status,detail FROM tasks WHERE kind='scan' AND dry=1 AND status!='cancelled'
                                 ORDER BY status='running' DESC, status!='queued' DESC, id DESC LIMIT 1""").fetchone()
             if not tasks:
                 return {"task": None, "summary": [], "items": []}
