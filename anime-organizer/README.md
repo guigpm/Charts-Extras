@@ -93,3 +93,12 @@ Preserve o mesmo PVC ou dataset de `/data` durante o upgrade. A tarefa
 interrompida volta à fila com o mesmo número. Ela enumera as origens de novo
 e reaproveita os resultados gravados antes da interrupção. Execuções de
 versões anteriores a 0.2.6 ainda não gravavam esse cache.
+
+O TESTE também identifica vídeos de conteúdo idêntico que já estão na
+biblioteca, inclusive quando foram copiados manualmente e renomeados.
+A comparação calcula SHA-256 na biblioteca somente para candidatos com o
+mesmo tamanho e amostras iguais no início e no fim. Os hashes da biblioteca são reutilizados enquanto os
+arquivos estiverem intactos. No TESTE, uma correspondência exata sem
+legendas externas dispensa o probe de mídia. A verificação exige
+conteúdo byte a byte igual, portanto versões reencodadas ou alteradas
+continuam sujeitas à análise normal.

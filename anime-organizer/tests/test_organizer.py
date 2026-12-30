@@ -129,6 +129,32 @@ class OrganizerTest(unittest.TestCase):
             probe.assert_called_once()
         self.assertEqual(len(resumed.rows("SELECT DISTINCT sha256 FROM file_analysis")), 2)
 
+    def test_manual_library_copy_is_verified_in_test_without_a_probe(self):
+        app = self.organizer()
+        existing = self.library / "Renamed episode.mkv"
+        existing.write_bytes(self.original.read_bytes())
+        different = self.library / "Different episode.mkv"
+        different.write_bytes(b"x" * self.original.stat().st_size)
+        with patch("anime_organizer.media.inspect") as probe:
+            app.enqueue("scan")
+            app.step()
+            probe.assert_not_called()
+        report = app.simulation_report()["items"][0]
+        self.assertEqual((report["status"], report["reason"], report["destination"]),
+                         ("unchanged", "already_in_library", existing.name))
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(app, credentials, False)) as client:
+            result = client.get("/api/analysis?q=Renamed", auth=credentials).json()[0]
+            self.assertEqual(result["library_match"], existing.name)
+            self.assertIsNone(result["destination"])
+
+        existing.unlink()
+        with patch("anime_organizer.media.inspect", return_value=[]) as probe:
+            app.enqueue("scan")
+            app.step()
+            probe.assert_called_once()
+        self.assertEqual(app.simulation_report()["items"][0]["status"], "review")
+
     def test_http_test_mode_blocks_operational_controls(self):
         app = self.organizer(dry=True)
         credentials = ("admin", "test-only-credential")

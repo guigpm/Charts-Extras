@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS inventory (
   id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL,
   title_key TEXT NOT NULL, release_group TEXT NOT NULL, metadata TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS inventory_size ON inventory(json_extract(fingerprint,'$[2]'));
 CREATE INDEX IF NOT EXISTS inventory_title ON inventory(title_key);
 CREATE INDEX IF NOT EXISTS inventory_group ON inventory(release_group);
 CREATE TABLE IF NOT EXISTS specials (
@@ -173,6 +174,7 @@ class Organizer:
                 "files": {"classification": "TEXT NOT NULL DEFAULT 'unknown'", "context": "TEXT NOT NULL DEFAULT '{}'",
                           "packed": "TEXT"},
                 "history": {"detail": "TEXT"},
+                "inventory": {"sha256": "TEXT"},
                 "tasks": {"finished": "INTEGER", "resumes": "INTEGER NOT NULL DEFAULT 0"},
                 "rules": {"active": "INTEGER NOT NULL DEFAULT 1", "origin": "INTEGER", "created": "INTEGER",
                           "applied": "INTEGER NOT NULL DEFAULT 0", "priority": "INTEGER NOT NULL DEFAULT 0"},
@@ -182,6 +184,7 @@ class Organizer:
                 for name, definition in columns.items():
                     if name not in present:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+            db.execute("CREATE INDEX IF NOT EXISTS inventory_sha256 ON inventory(sha256)")
             db.execute("UPDATE rules SET created=updated WHERE created IS NULL")
             db.execute("UPDATE tasks SET status='queued',resumes=resumes+1 WHERE status='running'")
             if self.dry:
@@ -272,8 +275,9 @@ class Organizer:
         rows = self.rows("SELECT category FROM content_decisions WHERE source=? AND path=?", (str(source), str(path)))
         return rows[0]["category"] if rows else None
 
-    def scan(self, dry=False):
-        self.inventory()
+    def scan(self, dry=False, *, refresh_inventory=True):
+        if refresh_inventory:
+            self.inventory()
         self.progress.phase("torrent_status")
         torrents = self.torrents.fetch() if self.torrents else None
         for root, relative in self.walk_files(self.sources, "scanning"):
@@ -316,6 +320,8 @@ class Organizer:
             self.progress.update(done=position + 1)
 
     def simulate(self, task):
+        # Inventory is read-only with respect to media and remains available to the live dashboard.
+        self.inventory()
         # The analysis may reuse rules, but temporary rows never become live approvals.
         with TemporaryDirectory(dir=self.temporary, prefix="anime-test-") as temporary:
             simulation = copy(self)
@@ -324,7 +330,7 @@ class Organizer:
             with self.db() as original, simulation.db() as snapshot:
                 original.backup(snapshot)
                 snapshot.execute("DELETE FROM downloads")
-            simulation.scan(dry=True)
+            simulation.scan(dry=True, refresh_inventory=False)
             self.progress.phase("writing_report")
             with simulation.db() as snapshot, self.db() as actual:
                 actual.execute("DELETE FROM simulation_results WHERE task=?", (task,))
@@ -339,7 +345,7 @@ class Organizer:
     def predictions(self, task, db):
         claimed = set()
         for row in db.execute("""SELECT d.source,d.path,d.category,d.reason,
-                               f.status,f.suggestion,f.evidence,f.context,f.bytes
+                               f.status,f.suggestion,f.evidence,f.context,f.bytes,d.evidence AS download_evidence
                                FROM downloads d LEFT JOIN files f
                                ON d.source=f.source AND d.path=f.path ORDER BY d.source,d.path"""):
             status, reason, destination = "excluded", row["reason"], None
@@ -348,6 +354,8 @@ class Organizer:
             elif row["reason"] in {"incomplete_or_unstable", "incomplete_download", "torrent_api_unavailable",
                                      "torrent_not_confirmed", "torrent_incomplete"}:
                 status = "blocked"
+            elif reason == "already_in_library":
+                status, destination = "unchanged", json.loads(row["download_evidence"])["library_match"]
             elif row["status"] in {"organized", "duplicate"}:
                 status, reason = "unchanged", row["status"]
             elif row["status"] == "pending":
@@ -407,7 +415,7 @@ class Organizer:
             with self.db() as db:
                 db.execute("""INSERT INTO inventory(path, fingerprint, title_key, release_group, metadata)
                               VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET
-                              fingerprint=excluded.fingerprint,title_key=excluded.title_key,
+                              fingerprint=excluded.fingerprint,sha256=NULL,title_key=excluded.title_key,
                               release_group=excluded.release_group,metadata=excluded.metadata
                               WHERE excluded.fingerprint != inventory.fingerprint""",
                            (str(relative), marker, triage.normalized(parsed.get("title") or relative.stem),
@@ -460,6 +468,45 @@ class Organizer:
         if reason != "archive_members_reviewed":
             self.block_pending(root, path)
 
+    def library_match(self, source_handle, fingerprint, digest):
+        with self.db(self.analysis_database) as db:
+            candidates = db.execute("""SELECT path,fingerprint,sha256 FROM inventory WHERE
+                                       json_extract(fingerprint,'$[2]')=? AND (sha256=? OR sha256 IS NULL)
+                                       ORDER BY sha256 IS NULL,path""", (fingerprint[2], digest)).fetchall()
+        source_sample = None
+        sample_size = 64 * 1024
+        sample_offsets = (0, max(sample_size, fingerprint[2] - sample_size))
+
+        def sample(handle):
+            return tuple(os.pread(handle.fileno(), sample_size, offset) for offset in sample_offsets)
+
+        for row in candidates:
+            try:
+                with media.regular(self.library, Path(row["path"])) as handle:
+                    marker = media.fingerprint(handle)
+                    if json.dumps(marker) != row["fingerprint"]:
+                        continue
+                    known = row["sha256"]
+                    if not known:
+                        if marker == fingerprint:
+                            known = digest
+                        else:
+                            if source_sample is None:
+                                source_sample = sample(source_handle)
+                            if sample(handle) != source_sample:
+                                continue
+                            known = media.checksum(handle)
+                        if media.fingerprint(handle) != marker:
+                            continue
+                        with self.db(self.analysis_database) as db:
+                            db.execute("UPDATE inventory SET sha256=? WHERE path=? AND fingerprint=?",
+                                       (known, row["path"], row["fingerprint"]))
+                    if known == digest:
+                        return row["path"]
+            except (OSError, ValueError):
+                continue
+        return None
+
     def analyze(self, handle, source, path, actual, sidecars, dry):
         # Probe inputs can change independently of the video.
         def probe_inputs():
@@ -480,21 +527,25 @@ class Organizer:
                 "SELECT * FROM file_analysis WHERE source=? AND path=? AND fingerprint=?",
                 (source, str(path), fingerprint),
             ).fetchone()
-        if saved and saved["inputs"] == inputs:
-            return json.loads(saved["evidence"])
-
-        evidence = media.inspect(handle, sidecars, **self.ocr)
-        if any(entry["type"] == "unreadable" for entry in evidence):
-            return evidence
         digest = saved["sha256"] if saved else media.checksum(handle)
-        if media.fingerprint(handle) == actual and probe_inputs() == inputs:
+        match = self.library_match(handle, actual, digest)
+        if saved and (saved["inputs"] == inputs or (not saved["inputs"] and dry and match and not sidecars)):
+            return json.loads(saved["evidence"]), match
+
+        if dry and match and not sidecars:
+            # An exact copy needs no subtitle probe to be reported in TESTE.
+            inputs, evidence = "", []
+        else:
+            evidence = media.inspect(handle, sidecars, **self.ocr)
+        if (not any(entry["type"] == "unreadable" for entry in evidence)
+                and media.fingerprint(handle) == actual and (not inputs or probe_inputs() == inputs)):
             with self.db(self.analysis_database) as db:
                 db.execute("""INSERT INTO file_analysis(source,path,fingerprint,inputs,sha256,evidence,tested)
                               VALUES (?,?,?,?,?,?,?) ON CONFLICT(source,path) DO UPDATE SET
                               fingerprint=excluded.fingerprint,inputs=excluded.inputs,sha256=excluded.sha256,
                               evidence=excluded.evidence,tested=excluded.tested,analyzed=unixepoch()""",
                            (source, str(path), fingerprint, inputs, digest, json.dumps(evidence), int(dry)))
-        return evidence
+        return evidence, match
 
     def inspect(self, source, root, path, dry, *, packed=None, torrent=None):
         display = f"{packed['archive']} :: {path}" if packed else str(path)
@@ -521,12 +572,19 @@ class Organizer:
                 sidecars = [(name, root, path.parent / name) for name in neighbors
                             if Path(name).suffix.lower() in self.subtitles and
                             (Path(name).stem == path.stem or Path(name).stem.startswith(path.stem + "."))]
+                match = None
                 try:
-                    evidence = (media.inspect(handle, sidecars, **self.ocr) if packed else
-                                self.analyze(handle, source, path, actual, sidecars, dry))
+                    if packed:
+                        evidence = media.inspect(handle, sidecars, **self.ocr)
+                    else:
+                        evidence, match = self.analyze(handle, source, path, actual, sidecars, dry)
                 except (subprocess.SubprocessError, ValueError, OSError):
                     evidence = [{"type": "unreadable", "confirmed": False}]
                 if media.fingerprint(handle) != actual:
+                    return
+                if dry and match:
+                    context["library_match"] = match
+                    self.record(source, display, manual or "unknown", "already_in_library", context)
                     return
         except (ValueError, OSError):
             return

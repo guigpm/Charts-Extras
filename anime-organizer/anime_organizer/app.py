@@ -221,12 +221,17 @@ def create_app(organizer=None, credentials=None, start_worker=True):
     @app.get("/api/analysis")
     def analysis_log(q: str = "", duplicates: bool = False, offset: int = 0,
                      state: Organizer = Depends(auth)):
-        rows = state.rows("""SELECT a.source, a.path, a.sha256, a.tested, a.analyzed, f.destination,
+        rows = state.rows("""WITH analyzed AS (
+                             SELECT a.*, f.destination,
+                             (SELECT i.path FROM inventory i WHERE i.sha256=a.sha256 ORDER BY i.path LIMIT 1)
+                             AS library_match
+                             FROM file_analysis a LEFT JOIN files f ON f.source=a.source AND f.path=a.path
+                             AND f.fingerprint=a.fingerprint)
+                             SELECT a.source, a.path, a.sha256, a.tested, a.analyzed, a.destination, a.library_match,
                              (SELECT count(*) FROM file_analysis WHERE sha256=a.sha256) AS matches
-                             FROM file_analysis a LEFT JOIN files f
-                             ON f.source=a.source AND f.path=a.path AND f.fingerprint=a.fingerprint
+                             FROM analyzed a
                              WHERE (?='' OR instr(lower(a.path || ' ' || a.sha256 || ' ' ||
-                             coalesce(f.destination,'')),lower(?)) > 0)
+                             coalesce(a.destination,'') || ' ' || coalesce(a.library_match,'')),lower(?)) > 0)
                              AND (NOT ? OR EXISTS(SELECT 1 FROM file_analysis b WHERE b.sha256=a.sha256
                              AND (b.source!=a.source OR b.path!=a.path)))
                              ORDER BY a.analyzed DESC, a.source, a.path LIMIT 51 OFFSET ?""",

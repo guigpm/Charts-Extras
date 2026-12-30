@@ -360,7 +360,7 @@ let simulationTask = null;
 let simulationTimer;
 const resultStatus = {planned_copy:'Cópia prevista', review:'Revisar', blocked:'Bloqueado',
                       excluded:'Sem cópia', unchanged:'Sem alteração'};
-const resultReason = {approval_required:'Requer aprovação', confirmed_active_rule:'Regra ativa e legenda confirmada',
+const resultReason = {already_in_library:'Já está na biblioteca · SHA-256 igual',approval_required:'Requer aprovação', confirmed_active_rule:'Regra ativa e legenda confirmada',
                       destination_exists:'Destino já existe', planned_destination_collision:'Outro arquivo prevê o mesmo destino', destination_unconfirmed:'Destino ainda não confirmado',
                       archive_not_extracted_in_test:'Compactado registrado sem extração',
                       unreadable_media:'Vídeo ilegível ou incompleto', incomplete_or_unstable:'Arquivo instável ou incompleto',
@@ -384,7 +384,7 @@ async function loadSimulation(append=false) {
   for (const row of report.items) {
     const card = element('article','',list);
     element('strong',(resultStatus[row.status] || row.status) + ' · ' + row.path,card);
-    if (row.destination) element('p','Destino previsto: ' + row.destination,card);
+    if (row.destination) element('p',(row.reason === 'already_in_library' ? 'Já na biblioteca: ' : 'Destino previsto: ') + row.destination,card);
     element('small',resultReason[row.reason] || row.reason,card);
     contentControls(row,card);
   }
@@ -421,7 +421,8 @@ function runLine(row, parent) {
 function analysisLine(row, parent) {
   element('strong', row.origin + ' · ' + row.path, parent);
   element('p', [row.tested ? 'Analisado em TESTE' : 'Analisado em operação', localDate(row.analyzed),
-    row.destination ? 'Destino: ' + row.destination : 'Sem destino registrado',
+    row.library_match ? 'Já na biblioteca (SHA-256 igual): ' + row.library_match :
+      row.destination ? 'Cópia registrada pelo organizador: ' + row.destination : 'Sem cópia idêntica confirmada na biblioteca',
     row.matches > 1 ? row.matches + ' registros com este hash' : ''].filter(Boolean).join(' · '), parent);
   const hash = element('button', row.sha256, parent);
   hash.classList.add('font-monospace', 'text-break', 'mb-2');
