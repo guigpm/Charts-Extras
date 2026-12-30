@@ -102,3 +102,12 @@ arquivos estiverem intactos. No TESTE, uma correspondência exata sem
 legendas externas dispensa o probe de mídia. A verificação exige
 conteúdo byte a byte igual, portanto versões reencodadas ou alteradas
 continuam sujeitas à análise normal.
+
+## Paralelismo da varredura
+
+Em **Acompanhamento → Configuração da varredura**, ajuste **Threads de
+análise** entre 1 e 16. O padrão é 2. A configuração fica no SQLite
+de Data e entra em vigor na próxima varredura, inclusive em TESTE.
+A preparação de arquivos usa threads para ler mídia, calcular hashes
+e consultar FFmpeg/OCR. A fila aplica as decisões e cópias em ordem.
+O número de threads é compartilhado por essas operações de análise.

@@ -45,6 +45,17 @@
             <div><small>Restante na etapa</small><strong id="job-eta">—</strong></div>
           </div>
         </section>
+        <section class="panel">
+          <h2>Configuração da varredura</h2>
+          <form id="scan-settings" class="row g-2 align-items-end">
+            <div class="col-auto">
+              <label class="form-label" for="scan-workers">Threads de análise</label>
+              <input class="form-control" id="scan-workers" type="number" min="1" max="16" step="1" value="2" required disabled>
+            </div>
+            <div class="col-auto"><button class="btn btn-outline-secondary" id="save-scan-workers" disabled>Salvar</button></div>
+          </form>
+          <p class="text-body-secondary mt-2 mb-0" id="scan-settings-feedback" role="status">Aplica-se na próxima varredura.</p>
+        </section>
         <section class="panel" id="simulation"><h2>Resultado esperado</h2>
           <p id="simulation-status" class="text-body-secondary" role="status"></p>
           <div id="simulation-items"></div>
@@ -485,6 +496,7 @@ async function refreshProgress() {
       (task.dry ? 'Teste' : jobKinds[task.kind] || task.kind) + ' · ' +
       (running ? phases[task.phase] || task.phase : jobStates[task.status] || task.status) : 'Nenhuma tarefa em execução';
     byId('job-path').textContent = task?.path === '.' ? 'Diretório principal' : task?.path || '';
+    if (running && task?.workers) byId('job-phase').textContent += ' · ' + task.workers + (task.workers === 1 ? ' thread' : ' threads');
     if (task?.resumes && running) byId('job-phase').textContent += ' · Retomada';
     byId('job-percent').textContent = percent == null ? '—' : percent + '%';
     byId('job-count').textContent = task?.total == null ? '—' : task.done + ' / ' + task.total;
@@ -514,6 +526,26 @@ async function act(path, body={}) {
 }
 document.querySelectorAll('[data-op]').forEach(button => button.onclick = () => act(button.dataset.op));
 byId('refresh').onclick = () => Promise.all([refresh(),loadSimulation(),loadHistory(),loadAnalysis()]).catch(error => byId('notice').textContent = error.message);
+const workerInput = byId('scan-workers');
+const workerButton = byId('save-scan-workers');
+const workerFeedback = byId('scan-settings-feedback');
+api('/api/scan/settings').then(({workers}) => {
+  workerInput.value = workers;
+  workerInput.disabled = workerButton.disabled = false;
+}).catch(error => { workerFeedback.textContent = error.message; });
+byId('scan-settings').onsubmit = async event => {
+  event.preventDefault();
+  workerInput.disabled = workerButton.disabled = true;
+  try {
+    const {workers} = await api('/api/scan/settings', {workers: workerInput.valueAsNumber});
+    workerInput.value = workers;
+    workerFeedback.textContent = 'Salvo. Aplica-se na próxima varredura.';
+  } catch (error) {
+    workerFeedback.textContent = error.message;
+  } finally {
+    workerInput.disabled = workerButton.disabled = false;
+  }
+};
 loadMetadata().catch(error => byId('notice').textContent = error.message);
 byId('refresh').click();
 refreshProgress();

@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Barrier, Lock
 import unittest
 import zipfile
 import tarfile
@@ -86,6 +87,7 @@ class OrganizerTest(unittest.TestCase):
 
     def test_interrupted_test_reuses_hash_and_probe_after_restart_and_when_enabled(self):
         app = self.organizer()
+        app.set_scan_workers(1)
         other = self.source / "Z Anime S01E01.mkv"
         other.write_bytes(self.original.read_bytes())
         task = app.enqueue("scan")
@@ -128,6 +130,41 @@ class OrganizerTest(unittest.TestCase):
             resumed.scan()
             probe.assert_called_once()
         self.assertEqual(len(resumed.rows("SELECT DISTINCT sha256 FROM file_analysis")), 2)
+
+    def test_workers_overlap_and_setting_is_persistent(self):
+        app = self.organizer()
+        (self.source / "Z Anime S01E02.mkv").write_bytes(b"second synthetic media")
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(app, credentials, False)) as client:
+            url = "/api/scan/settings"
+            self.assertEqual(client.get(url, auth=credentials).json(), {"workers": 2})
+            self.assertEqual(client.post(url, json={"workers": 3}).status_code, 401)
+            for invalid in [0, 17, 2.5, True, "2"]:
+                self.assertEqual(client.post(url, auth=credentials, json={"workers": invalid}).status_code, 422)
+            for workers in [1, 16, 2]:
+                self.assertEqual(client.post(url, auth=credentials, json={"workers": workers}).json(),
+                                 {"workers": workers})
+
+        restarted = self.organizer()
+        self.assertEqual(restarted.scan_workers(), 2)
+        ready = Barrier(2)
+        entered = []
+        lock = Lock()
+
+        def probe(handle, *args, **kwargs):
+            with lock:
+                entered.append(os.pread(handle.fileno(), 64, 0))
+            ready.wait(timeout=5)
+            return [{"type": "internal", "confirmed": True}]
+
+        with patch("anime_organizer.media.inspect", side_effect=probe):
+            restarted.enqueue("scan")
+            restarted.step()
+        self.assertEqual(set(entered), {b"synthetic media", b"second synthetic media"})
+        self.assertEqual(restarted.progress.snapshot()["workers"], 2)
+        self.assertEqual(restarted.simulation_report()["task"]["status"], "done")
+        self.assertEqual(len(restarted.simulation_report()["items"]), 2)
+        self.assertEqual(restarted.rows("SELECT * FROM files"), [])
 
     def test_manual_library_copy_is_verified_in_test_without_a_probe(self):
         app = self.organizer()

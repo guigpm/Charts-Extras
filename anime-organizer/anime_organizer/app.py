@@ -17,7 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from .organizer import Organizer
+from .organizer import MAX_SCAN_WORKERS, Organizer
 from .media import safe_component
 from .torrents import TorrentInventory
 from .metadata import MetadataSources
@@ -58,6 +58,10 @@ class ContentDecision(BaseModel):
     path: str = Field(max_length=4096)
     category: Literal["unknown", "anime_episode", "anime_movie", "anime_special",
                       "non_anime_movie", "non_anime_series"]
+
+
+class ScanSettings(BaseModel):
+    workers: int = Field(strict=True, ge=1, le=MAX_SCAN_WORKERS)
 
 
 class MetadataPriority(BaseModel):
@@ -116,8 +120,6 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             temporary=os.getenv("TEMPORARY_PATH", "/tmp"), torrents=torrents,
         )
         app.state.organizer = state
-        with state.db() as db:
-            db.execute("CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
         app.state.metadata = MetadataSources(os.getenv("TMDB_TOKEN", ""))
         interval = int(os.getenv("SCAN_INTERVAL", "0"))
         export_interval = int(os.getenv("EXPORT_INTERVAL", "300"))
@@ -196,6 +198,15 @@ def create_app(organizer=None, credentials=None, start_worker=True):
     @app.get("/api/animes")
     def library(state: Organizer = Depends(auth)):
         return state.rows("SELECT id,destination,bytes,status,updated,evidence FROM files WHERE destination IS NOT NULL ORDER BY destination LIMIT 500")
+
+    @app.get("/api/scan/settings")
+    def scan_settings(state: Organizer = Depends(auth)):
+        return {"workers": state.scan_workers()}
+
+    @app.post("/api/scan/settings")
+    def save_scan_settings(settings: ScanSettings, state: Organizer = Depends(auth)):
+        state.set_scan_workers(settings.workers)
+        return {"workers": settings.workers}
 
     @app.get("/api/tasks/current")
     def current_task(state: Organizer = Depends(auth)):

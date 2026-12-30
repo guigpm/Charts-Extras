@@ -1,8 +1,11 @@
 """Persistent scanner, review queue and library publisher."""
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import copy
 from datetime import date
 from dataclasses import dataclass
+from functools import partial
 import json
 from pathlib import Path
 import os
@@ -16,7 +19,11 @@ from threading import Lock
 from . import archive, media, triage
 
 
+DEFAULT_SCAN_WORKERS = 2
+MAX_SCAN_WORKERS = 16
+
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
   dry INTEGER NOT NULL DEFAULT 0, started INTEGER, detail TEXT
@@ -275,34 +282,73 @@ class Organizer:
         rows = self.rows("SELECT category FROM content_decisions WHERE source=? AND path=?", (str(source), str(path)))
         return rows[0]["category"] if rows else None
 
-    def scan(self, dry=False, *, refresh_inventory=True):
+    def scan_workers(self):
+        with self.db(self.analysis_database) as db:
+            row = db.execute("SELECT value FROM settings WHERE name='scan_workers'").fetchone()
+        return int(row["value"]) if row else DEFAULT_SCAN_WORKERS
+
+    def set_scan_workers(self, workers):
+        if not 1 <= workers <= MAX_SCAN_WORKERS:
+            raise ValueError("Invalid scan worker count")
+        with self.db(self.analysis_database) as db:
+            db.execute("""INSERT INTO settings(name,value) VALUES ('scan_workers',?)
+                          ON CONFLICT(name) DO UPDATE SET value=excluded.value""", (str(workers),))
+
+    def scan(self, dry=False, *, refresh_inventory=True, workers=None):
+        workers = self.scan_workers() if workers is None else workers
+        self.progress.update(workers=workers)
         if refresh_inventory:
             self.inventory()
         self.progress.phase("torrent_status")
         torrents = self.torrents.fetch() if self.torrents else None
-        for root, relative in self.walk_files(self.sources, "scanning"):
-            category, reason = triage.classify(relative, self.videos, self.subtitles, self.excluded)
-            torrent, blocked = self.torrents.evidence(root, relative, torrents) if self.torrents else (None, None)
-            context = {"parent": str(relative.parent), "torrent": torrent}
-            manual = self.content_decision(root, relative) if category == "unknown" else None
-            if manual and manual not in triage.ANIME:
-                self.record(root, relative, manual, "admin_excluded", context)
-                self.block_pending(root, relative)
-            elif blocked and category in {"archive", "unknown"}:
-                self.record(root, relative, category, blocked, context)
-                self.block_pending(root, relative)
-            elif reason == "anime_identity_unconfirmed":
-                self.inspect(str(root), root, relative, dry or self.dry, torrent=torrent)
-            elif category == "archive":
-                if dry or self.dry:
-                    self.record(root, relative, category, "archive_not_extracted_in_test", context)
-                else:
-                    self.scan_archive(root, relative, torrent=torrent)
-            else:
-                self.record(root, relative, category, reason, context)
+        prepare = partial(self.prepare_scan_file, dry=dry or self.dry, torrents=torrents)
+        files = self.enumerate_files(self.sources, "count_sources")
+        self.progress.phase("scanning", len(files))
+        # Keep only one bounded window in flight and apply decisions in traversal order.
+        if files:
+            self.progress.update(path=str(files[0][1]))
+        pending = deque()
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="anime-scan") as pool:
+            remaining = iter(files)
+            for _, (root, path) in zip(range(workers), remaining):
+                pending.append((path, pool.submit(prepare, root, path)))
+            done = 0
+            while pending:
+                path, future = pending.popleft()
+                self.progress.update(path=str(path))
+                action = future.result()
+                if action:
+                    action()
+                done += 1
+                self.progress.update(done=done)
+                following = next(remaining, None)
+                if following:
+                    root, path = following
+                    pending.append((path, pool.submit(prepare, root, path)))
 
-    def walk_files(self, roots, phase, *, suffixes=None, onerror=None):
-        self.progress.phase("count_library" if phase == "inventory" else "count_sources")
+    def record_blocked(self, root, path, category, reason, context):
+        self.record(root, path, category, reason, context)
+        self.block_pending(root, path)
+
+    def prepare_scan_file(self, root, relative, *, dry, torrents):
+        category, reason = triage.classify(relative, self.videos, self.subtitles, self.excluded)
+        torrent, blocked = self.torrents.evidence(root, relative, torrents) if self.torrents else (None, None)
+        context = {"parent": str(relative.parent), "torrent": torrent}
+        manual = self.content_decision(root, relative) if category == "unknown" else None
+        if manual and manual not in triage.ANIME:
+            return partial(self.record_blocked, root, relative, manual, "admin_excluded", context)
+        if blocked and category in {"archive", "unknown"}:
+            return partial(self.record_blocked, root, relative, category, blocked, context)
+        if reason == "anime_identity_unconfirmed":
+            return self.prepare_inspection(str(root), root, relative, dry, torrent=torrent)
+        if category == "archive":
+            if not dry:
+                return partial(self.scan_archive, root, relative, torrent=torrent)
+            reason = "archive_not_extracted_in_test"
+        return partial(self.record, root, relative, category, reason, context)
+
+    def enumerate_files(self, roots, counting_phase, *, suffixes=None, onerror=None):
+        self.progress.phase(counting_phase)
         files = []
         for root in roots:
             for folder, dirs, names in os.walk(root, followlinks=False, onerror=onerror):
@@ -313,6 +359,11 @@ class Organizer:
                     if name.startswith(".") or path.is_symlink() or (suffixes and path.suffix.lower() not in suffixes):
                         continue
                     files.append((root, path.relative_to(root)))
+        return files
+
+    def walk_files(self, roots, phase, *, suffixes=None, onerror=None):
+        files = self.enumerate_files(roots, "count_library" if phase == "inventory" else "count_sources",
+                                     suffixes=suffixes, onerror=onerror)
         self.progress.phase(phase, len(files))
         for position, (root, path) in enumerate(files):
             self.progress.update(path=str(path), done=position)
@@ -320,6 +371,8 @@ class Organizer:
             self.progress.update(done=position + 1)
 
     def simulate(self, task):
+        workers = self.scan_workers()
+        self.progress.update(workers=workers)
         # Inventory is read-only with respect to media and remains available to the live dashboard.
         self.inventory()
         # The analysis may reuse rules, but temporary rows never become live approvals.
@@ -330,7 +383,7 @@ class Organizer:
             with self.db() as original, simulation.db() as snapshot:
                 original.backup(snapshot)
                 snapshot.execute("DELETE FROM downloads")
-            simulation.scan(dry=True, refresh_inventory=False)
+            simulation.scan(dry=True, refresh_inventory=False, workers=workers)
             self.progress.phase("writing_report")
             with simulation.db() as snapshot, self.db() as actual:
                 actual.execute("DELETE FROM simulation_results WHERE task=?", (task,))
@@ -548,24 +601,25 @@ class Organizer:
         return evidence, match
 
     def inspect(self, source, root, path, dry, *, packed=None, torrent=None):
+        action = self.prepare_inspection(source, root, path, dry, packed=packed, torrent=torrent)
+        if action:
+            action()
+
+    def prepare_inspection(self, source, root, path, dry, *, packed=None, torrent=None):
         display = f"{packed['archive']} :: {path}" if packed else str(path)
         manual = self.content_decision(source, display)
         if manual and manual not in triage.ANIME:
-            self.record(source, display, manual, "admin_excluded")
-            self.block_pending(source, display)
-            return
+            return partial(self.record_blocked, source, display, manual, "admin_excluded", {})
         context = {"parent": str(path.parent), "torrent": torrent}
         try:
             with media.regular(root, path) as handle:
                 actual = media.fingerprint(handle)
                 mark = packed["marker"] if packed else actual
                 if actual[2] < self.min_bytes or (not packed and time.time_ns() - actual[3] < self.stability * 10**9):
-                    self.record(source, display, "unknown", "incomplete_or_unstable", context)
-                    return
+                    return partial(self.record, source, display, "unknown", "incomplete_or_unstable", context)
                 files = self.rows("SELECT * FROM files WHERE source=? AND path=?", (source, display))
                 if files and json.loads(files[0]["fingerprint"]) == mark and files[0]["status"] in {"organized", "duplicate", "ignored"}:
-                    self.record(source, display, files[0]["classification"], files[0]["status"], context)
-                    return
+                    return partial(self.record, source, display, files[0]["classification"], files[0]["status"], context)
                 with media.directory(root, path.parts[:-1]) as fd:
                     neighbors = sorted(os.listdir(fd))
                 context["neighbors"] = neighbors[:20]
@@ -584,9 +638,15 @@ class Organizer:
                     return
                 if dry and match:
                     context["library_match"] = match
-                    self.record(source, display, manual or "unknown", "already_in_library", context)
-                    return
+                    return partial(self.record, source, display, manual or "unknown", "already_in_library", context)
         except (ValueError, OSError):
+            return
+        return partial(self.finish_inspection, source, path, dry, packed, display, mark, actual[2], evidence, context)
+
+    def finish_inspection(self, source, path, dry, packed, display, mark, size, evidence, context):
+        manual = self.content_decision(source, display)
+        if manual and manual not in triage.ANIME:
+            self.record_blocked(source, display, manual, "admin_excluded", context)
             return
         _, _, decision = triage.media_name(path)
         rules = []
@@ -632,7 +692,7 @@ class Organizer:
                 classification=excluded.classification,context=excluded.context,packed=excluded.packed
                 WHERE files.fingerprint != excluded.fingerprint OR files.status IN ('pending','blocked')
                 RETURNING id
-            """, (source, display, json.dumps(mark), json.dumps(decision), json.dumps(evidence), actual[2], classification,
+            """, (source, display, json.dumps(mark), json.dumps(decision), json.dumps(evidence), size, classification,
                   json.dumps(context), json.dumps({**packed, "member": str(path)}) if packed else None)).fetchone()
         if row and decision and self.automatic and rules and not dry and not packed and not manual and any(item["confirmed"] for item in evidence):
             try:
