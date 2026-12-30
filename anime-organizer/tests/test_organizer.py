@@ -266,6 +266,12 @@ class OrganizerTest(unittest.TestCase):
             self.assertEqual([call.args for call in wait.call_args_list], [(3,), (3,)])
             self.assertEqual(app.rows("SELECT * FROM file_analysis"), [])
             app.replay_deferred_analysis()
+            with patch.object(app, "defer_analysis", side_effect=OSError("disk full")):
+                with patch("anime_organizer.organizer.time.sleep"):
+                    with self.assertRaises(sqlite3.OperationalError) as failure:
+                        app.analyze(video, str(self.source), Path("Other S01E02.mkv"),
+                                    media.fingerprint(video), [], True)
+            self.assertIsInstance(failure.exception.__cause__, OSError)
         queued = list(app.deferred_root.glob("*/*.json"))
         with self.original.open("rb") as video:
             self.assertEqual(queued[0].stem, media.checksum(video))

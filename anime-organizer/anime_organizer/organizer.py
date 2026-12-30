@@ -365,6 +365,7 @@ class Organizer:
             else:
                 self.export()
         except (OSError, ValueError, sqlite3.Error) as error:
+            LOG.exception("Falha na tarefa %s do Anime Organizer", task["id"])
             status, detail = "failed", type(error).__name__
         with self.db() as db:
             db.execute("UPDATE tasks SET status=?, detail=?, finished=unixepoch() WHERE id=?", (status, detail, task["id"]))
@@ -727,7 +728,10 @@ class Organizer:
             except sqlite3.OperationalError as error:
                 if not sqlite_busy(error):
                     raise
-                self.defer_analysis(result)
+                try:
+                    self.defer_analysis(result)
+                except OSError as queue_error:
+                    raise error from queue_error
         return evidence, match
 
     def inspect(self, source, root, path, dry, *, packed=None, torrent=None):
