@@ -84,6 +84,47 @@ class OrganizerTest(unittest.TestCase):
         self.assertEqual(app.rows("SELECT status FROM tasks WHERE kind='export'"), [{"status": "skipped"}])
         self.assertEqual(list(self.knowledge.iterdir()), [])
 
+    def test_interrupted_test_reuses_hash_and_probe_after_restart_and_when_enabled(self):
+        app = self.organizer()
+        other = self.source / "Z Anime S01E01.mkv"
+        other.write_bytes(self.original.read_bytes())
+        task = app.enqueue("scan")
+        evidence = [{"type": "internal", "confirmed": True}]
+        with patch("anime_organizer.media.inspect", side_effect=[evidence, KeyboardInterrupt]):
+            with self.assertRaises(KeyboardInterrupt):
+                app.step()
+        first = app.rows("SELECT sha256,tested FROM file_analysis")
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0]["tested"], 1)
+
+        resumed = self.organizer(dry=False)
+        with patch("anime_organizer.media.inspect", return_value=evidence) as probe:
+            resumed.step()
+            probe.assert_called_once()
+        self.assertEqual(resumed.rows("SELECT * FROM files"), [])
+        self.assertFalse(list(self.library.iterdir()))
+        with patch("anime_organizer.media.inspect") as probe, patch.object(media, "checksum") as digest:
+            resumed.scan()
+            probe.assert_not_called()
+            digest.assert_not_called()
+        self.assertEqual(len(resumed.rows("SELECT * FROM files")), 2)
+        resumed.approve(1, self.decision)
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(resumed, credentials, False)) as client:
+            history = client.get("/api/tasks/history?q=teste", auth=credentials).json()
+            self.assertEqual((history[0]["id"], history[0]["status"], history[0]["resumes"]), (task, "done", 1))
+            records = client.get("/api/analysis", params={"duplicates": True, "q": first[0]["sha256"]},
+                                 auth=credentials).json()
+            self.assertEqual({row["path"] for row in records}, {self.original.name, other.name})
+            self.assertTrue(all(row["matches"] == 2 and row["origin"] == "Origem 1" for row in records))
+            self.assertTrue(any(row["destination"] for row in records))
+            self.assertEqual(client.get("/api/analysis").status_code, 401)
+        other.write_bytes(b"modified synthetic media")
+        with patch("anime_organizer.media.inspect", return_value=evidence) as probe:
+            resumed.scan()
+            probe.assert_called_once()
+        self.assertEqual(len(resumed.rows("SELECT DISTINCT sha256 FROM file_analysis")), 2)
+
     def test_http_test_mode_blocks_operational_controls(self):
         app = self.organizer(dry=True)
         credentials = ("admin", "test-only-credential")

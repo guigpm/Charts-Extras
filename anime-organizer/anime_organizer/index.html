@@ -50,7 +50,26 @@
           <div id="simulation-items"></div>
           <button class="btn btn-outline-secondary" type="button" id="simulation-more" hidden>Ver mais resultados</button>
         </section>
-        <section class="panel"><h2>Fila e histórico</h2><div id="tasks"></div></section>
+        <section class="panel"><h2>Fila</h2><div id="tasks"></div></section>
+        <section class="panel">
+          <h2>Histórico de execuções</h2>
+          <form id="run-search" class="row g-2 mb-3">
+            <div class="col"><input class="form-control" name="q" type="search" aria-label="Buscar no histórico" placeholder="Número da execução, tipo ou erro"></div>
+            <div class="col-auto"><button class="btn btn-outline-secondary">Buscar</button></div>
+          </form>
+          <div id="run-results" aria-live="polite"></div>
+          <button type="button" class="btn btn-outline-secondary" id="run-more" hidden>Ver mais execuções</button>
+        </section>
+        <section class="panel">
+          <h2>Arquivos analisados</h2>
+          <form id="analysis-search" class="row g-2 mb-3 align-items-center">
+            <div class="col"><input class="form-control" name="q" type="search" aria-label="Buscar arquivos analisados" placeholder="Nome, destino ou SHA-256"></div>
+            <label class="col-auto"><input class="form-check-input" name="duplicates" type="checkbox"> Só duplicados</label>
+            <div class="col-auto"><button class="btn btn-outline-secondary">Buscar</button></div>
+          </form>
+          <div id="analysis-results" aria-live="polite"></div>
+          <button type="button" class="btn btn-outline-secondary" id="analysis-more" hidden>Ver mais arquivos</button>
+        </section>
       </div>
       <div class="tab-pane" id="review" role="tabpanel">
         <section class="panel" data-test-hidden><h2>Central de Resolução</h2><div id="approvals"></div></section>
@@ -202,7 +221,7 @@ async function refresh() {
   for (const row of (status.dry_run ? [] : pending)) {
     const card = element('article', '', byId('approvals'));
     element('p', row.path, card);
-    element('small', row.source + ' · ' + row.classification, card);
+    element('small', row.classification, card);
     const context = JSON.parse(row.context);
     const summary = element('details','',card);
     element('summary','Evidências e conflitos',summary);
@@ -334,7 +353,7 @@ async function refresh() {
     remove.onclick = () => { if (confirm('Excluir esta regra?')) act('/api/rules',{pattern:rule.pattern,action:'delete'}); };
   }
   for (const row of library) element('p',row.destination,byId('library'));
-  for (const task of tasks) element('p','#'+task.id+' · '+(jobKinds[task.kind] || task.kind)+' · '+(jobStates[task.status] || task.status),byId('tasks'));
+  for (const task of tasks.filter(row => ['queued','running'].includes(row.status))) element('p','#'+task.id+' · '+(jobKinds[task.kind] || task.kind)+' · '+(jobStates[task.status] || task.status),byId('tasks'));
 }
 let simulationOffset = 0;
 let simulationTask = null;
@@ -365,7 +384,7 @@ async function loadSimulation(append=false) {
   for (const row of report.items) {
     const card = element('article','',list);
     element('strong',(resultStatus[row.status] || row.status) + ' · ' + row.path,card);
-    if (row.destination) element('p','Destino previsto: /library/' + row.destination,card);
+    if (row.destination) element('p','Destino previsto: ' + row.destination,card);
     element('small',resultReason[row.reason] || row.reason,card);
     contentControls(row,card);
   }
@@ -384,9 +403,75 @@ const phases = {preparing:'Preparando', count_library:'Contando arquivos da bibl
   writing_report:'Gerando o resultado esperado', exporting:'Exportando Markdown'};
 function duration(seconds) {
   if (seconds === null || seconds === undefined) return '—';
-  const minutes = Math.floor(seconds / 60);
-  return minutes ? minutes + ' min ' + (seconds % 60) + ' s' : seconds + ' s';
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  return [hours ? hours + ' h' : '', minutes || hours ? minutes + ' min' : '', seconds % 60 + ' s']
+    .filter(Boolean).join(' ');
 }
+function localDate(epoch) {
+  return epoch ? new Date(epoch * 1000).toLocaleString('pt-BR') : '—';
+}
+function runLine(row, parent) {
+  element('strong', '#' + row.id + ' · ' + (row.dry ? 'Teste' : jobKinds[row.kind] || row.kind), parent);
+  const details = [jobStates[row.status] || row.status, localDate(row.started), duration(row.elapsed_seconds)];
+  if (row.resumes) details.push('Retomadas: ' + row.resumes);
+  if (row.detail) details.push(row.detail);
+  element('p', details.join(' · '), parent);
+}
+function analysisLine(row, parent) {
+  element('strong', row.origin + ' · ' + row.path, parent);
+  element('p', [row.tested ? 'Analisado em TESTE' : 'Analisado em operação', localDate(row.analyzed),
+    row.destination ? 'Destino: ' + row.destination : 'Sem destino registrado',
+    row.matches > 1 ? row.matches + ' registros com este hash' : ''].filter(Boolean).join(' · '), parent);
+  const hash = element('button', row.sha256, parent);
+  hash.classList.add('font-monospace', 'text-break', 'mb-2');
+  hash.title = 'Buscar todos os registros com este SHA-256';
+  hash.onclick = () => {
+    const form = byId('analysis-search');
+    form.elements.q.value = row.sha256;
+    form.requestSubmit();
+  };
+}
+function searchableLog(name, url, render) {
+  const form = byId(name + '-search');
+  const list = byId(name + '-results');
+  const more = byId(name + '-more');
+  let offset = 0;
+  let filters;
+  let request = 0;
+  async function update(append = false) {
+    if (!append) {
+      offset = 0;
+      filters = new URLSearchParams(new FormData(form));
+      if (filters.has('duplicates')) filters.set('duplicates', 'true');
+    }
+    const current = ++request;
+    more.disabled = true;
+    try {
+      filters.set('offset', offset);
+      const rows = await api(url + '?' + filters);
+      if (current !== request) return;
+      if (!append) list.replaceChildren();
+      for (const row of rows.slice(0, 50)) {
+        const item = element('article', '', list);
+        item.className = 'py-2 border-bottom text-break';
+        render(row, item);
+      }
+      if (!append && !rows.length) element('p', 'Nenhum registro encontrado.', list);
+      offset += 50;
+      more.hidden = rows.length <= 50;
+    } catch (error) {
+      if (current === request) byId('notice').textContent = error.message;
+    } finally {
+      if (current === request) more.disabled = false;
+    }
+  }
+  form.onsubmit = event => { event.preventDefault(); update(); };
+  more.onclick = () => update(true);
+  return update;
+}
+const loadHistory = searchableLog('run', '/api/tasks/history', runLine);
+const loadAnalysis = searchableLog('analysis', '/api/analysis', analysisLine);
 let lastFinished = null;
 async function refreshProgress() {
   try {
@@ -398,7 +483,8 @@ async function refreshProgress() {
     byId('job-phase').textContent = task ? '#' + task.id + ' · ' +
       (task.dry ? 'Teste' : jobKinds[task.kind] || task.kind) + ' · ' +
       (running ? phases[task.phase] || task.phase : jobStates[task.status] || task.status) : 'Nenhuma tarefa em execução';
-    byId('job-path').textContent = task?.path || '';
+    byId('job-path').textContent = task?.path === '.' ? 'Diretório principal' : task?.path || '';
+    if (task?.resumes && running) byId('job-phase').textContent += ' · Retomada';
     byId('job-percent').textContent = percent == null ? '—' : percent + '%';
     byId('job-count').textContent = task?.total == null ? '—' : task.done + ' / ' + task.total;
     byId('job-elapsed').textContent = duration(task?.elapsed_seconds);
@@ -410,9 +496,10 @@ async function refreshProgress() {
     else progress.setAttribute('aria-valuenow', percent);
     if (task && !running && lastFinished !== task.id) {
       lastFinished = task.id;
+      await Promise.all([loadHistory(), loadAnalysis(), loadSimulation()]);
       const tasks = await api('/api/tasks');
       byId('tasks').replaceChildren();
-      for (const row of tasks) element('p','#'+row.id+' · '+(jobKinds[row.kind] || row.kind)+' · '+(jobStates[row.status] || row.status),byId('tasks'));
+      for (const row of tasks.filter(row => ['queued','running'].includes(row.status))) element('p','#'+row.id+' · '+(jobKinds[row.kind] || row.kind)+' · '+(jobStates[row.status] || row.status),byId('tasks'));
     }
   } catch(error) {
     byId('job-phase').textContent = 'Não foi possível consultar o progresso.';
@@ -425,7 +512,7 @@ async function act(path, body={}) {
   catch(error){byId('notice').textContent = error.message;}
 }
 document.querySelectorAll('[data-op]').forEach(button => button.onclick = () => act(button.dataset.op));
-byId('refresh').onclick = () => Promise.all([refresh(),loadSimulation()]).catch(error => byId('notice').textContent = error.message);
+byId('refresh').onclick = () => Promise.all([refresh(),loadSimulation(),loadHistory(),loadAnalysis()]).catch(error => byId('notice').textContent = error.message);
 loadMetadata().catch(error => byId('notice').textContent = error.message);
 byId('refresh').click();
 refreshProgress();

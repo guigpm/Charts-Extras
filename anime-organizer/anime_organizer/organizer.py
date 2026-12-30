@@ -21,6 +21,13 @@ CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
   dry INTEGER NOT NULL DEFAULT 0, started INTEGER, detail TEXT
 );
+CREATE TABLE IF NOT EXISTS file_analysis (
+  source TEXT NOT NULL, path TEXT NOT NULL, fingerprint TEXT NOT NULL,
+  inputs TEXT NOT NULL, sha256 TEXT NOT NULL, evidence TEXT NOT NULL,
+  tested INTEGER NOT NULL, analyzed INTEGER NOT NULL DEFAULT (unixepoch()),
+  PRIMARY KEY(source,path)
+);
+CREATE INDEX IF NOT EXISTS file_analysis_sha256 ON file_analysis(sha256);
 CREATE TABLE IF NOT EXISTS simulation_results (
   task INTEGER NOT NULL, source TEXT NOT NULL, path TEXT NOT NULL,
   category TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL,
@@ -75,9 +82,12 @@ class TaskProgress:
         self.task = None
 
     def start(self, task):
+        task = dict(task)
         with self.lock:
             self.task = {"id": task["id"], "kind": task["kind"], "dry": bool(task["dry"]),
                          "status": "running", "started": time.monotonic(), "phase_started": time.monotonic(),
+                         "prior_seconds": max(0, time.time() - task["started"]) if task.get("started") else 0,
+                         "resumes": task.get("resumes", 0),
                          "phase": "preparing", "path": "", "done": 0, "total": None}
 
     def phase(self, phase, total=None):
@@ -95,7 +105,7 @@ class TaskProgress:
             task = dict(self.task)
         now = task.pop("finished", time.monotonic())
         phase_elapsed = now - task.pop("phase_started")
-        task["elapsed_seconds"] = round(now - task.pop("started"))
+        task["elapsed_seconds"] = round(now - task.pop("started") + task.pop("prior_seconds"))
         done, total = task["done"], task["total"]
         running = task["status"] == "running"
         task["percent"] = round(done * 100 / total) if total else (100 if task["status"] == "done" else None)
@@ -117,6 +127,7 @@ class Organizer:
                  archive_reserve=2 * 1024**3, archive_timeout=120, temporary="/tmp", torrents=None):
         self.progress = TaskProgress()
         self.database = Path(data) / "organizer.sqlite3"
+        self.analysis_database = self.database
         self.sources = [Path(path) for path in sources]
         self.library = Path(library)
         self.knowledge = Path(knowledge) if knowledge else None
@@ -162,6 +173,7 @@ class Organizer:
                 "files": {"classification": "TEXT NOT NULL DEFAULT 'unknown'", "context": "TEXT NOT NULL DEFAULT '{}'",
                           "packed": "TEXT"},
                 "history": {"detail": "TEXT"},
+                "tasks": {"finished": "INTEGER", "resumes": "INTEGER NOT NULL DEFAULT 0"},
                 "rules": {"active": "INTEGER NOT NULL DEFAULT 1", "origin": "INTEGER", "created": "INTEGER",
                           "applied": "INTEGER NOT NULL DEFAULT 0", "priority": "INTEGER NOT NULL DEFAULT 0"},
             }
@@ -171,13 +183,13 @@ class Organizer:
                     if name not in present:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
             db.execute("UPDATE rules SET created=updated WHERE created IS NULL")
-            db.execute("UPDATE tasks SET status='queued' WHERE status='running'")
+            db.execute("UPDATE tasks SET status='queued',resumes=resumes+1 WHERE status='running'")
             if self.dry:
                 db.execute("UPDATE tasks SET dry=1 WHERE kind='scan' AND status='queued'")
 
     @contextmanager
-    def db(self):
-        db = sqlite3.connect(self.database, timeout=15)
+    def db(self, database=None):
+        db = sqlite3.connect(database or self.database, timeout=15)
         db.row_factory = sqlite3.Row
         try:
             with db:
@@ -205,7 +217,7 @@ class Organizer:
             task = db.execute("SELECT * FROM tasks WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
             if not task:
                 return
-            db.execute("UPDATE tasks SET status='running', started=unixepoch() WHERE id=?", (task["id"],))
+            db.execute("UPDATE tasks SET status='running', started=coalesce(started,unixepoch()) WHERE id=?", (task["id"],))
         self.progress.start(task)
         status, detail = "done", None
         try:
@@ -223,7 +235,7 @@ class Organizer:
         except (OSError, ValueError, sqlite3.Error) as error:
             status, detail = "failed", type(error).__name__
         with self.db() as db:
-            db.execute("UPDATE tasks SET status=?, detail=? WHERE id=?", (status, detail, task["id"]))
+            db.execute("UPDATE tasks SET status=?, detail=?, finished=unixepoch() WHERE id=?", (status, detail, task["id"]))
         self.progress.finish(status)
 
     def record(self, root, path, category, reason, evidence=None):
@@ -290,7 +302,7 @@ class Organizer:
         files = []
         for root in roots:
             for folder, dirs, names in os.walk(root, followlinks=False, onerror=onerror):
-                self.progress.update(path=folder)
+                self.progress.update(path=str(Path(folder).relative_to(root)))
                 dirs[:] = sorted(d for d in dirs if not d.startswith("."))
                 for name in sorted(names):
                     path = Path(folder, name)
@@ -299,7 +311,7 @@ class Organizer:
                     files.append((root, path.relative_to(root)))
         self.progress.phase(phase, len(files))
         for position, (root, path) in enumerate(files):
-            self.progress.update(path=str(root / path), done=position)
+            self.progress.update(path=str(path), done=position)
             yield root, path
             self.progress.update(done=position + 1)
 
@@ -370,7 +382,7 @@ class Organizer:
     def simulation_report(self, offset=0):
         with self.db() as db:
             tasks = db.execute("""SELECT id,status,detail FROM tasks WHERE kind='scan' AND dry=1
-                                ORDER BY id DESC LIMIT 1""").fetchone()
+                                ORDER BY status='running' DESC, status!='queued' DESC, id DESC LIMIT 1""").fetchone()
             if not tasks:
                 return {"task": None, "summary": [], "items": []}
             summary = db.execute("""SELECT status,count(*) AS count,sum(bytes) AS bytes FROM simulation_results
@@ -448,6 +460,42 @@ class Organizer:
         if reason != "archive_members_reviewed":
             self.block_pending(root, path)
 
+    def analyze(self, handle, source, path, actual, sidecars, dry):
+        # Probe inputs can change independently of the video.
+        def probe_inputs():
+            markers = []
+            for name, root, relative in sidecars:
+                try:
+                    with media.regular(root, relative) as subtitle:
+                        marker = media.fingerprint(subtitle)
+                except (ValueError, OSError):
+                    marker = None
+                markers.append((name, marker))
+            return json.dumps([1, self.ocr, markers])
+
+        inputs = probe_inputs()
+        fingerprint = json.dumps(actual)
+        with self.db(self.analysis_database) as db:
+            saved = db.execute(
+                "SELECT * FROM file_analysis WHERE source=? AND path=? AND fingerprint=?",
+                (source, str(path), fingerprint),
+            ).fetchone()
+        if saved and saved["inputs"] == inputs:
+            return json.loads(saved["evidence"])
+
+        evidence = media.inspect(handle, sidecars, **self.ocr)
+        if any(entry["type"] == "unreadable" for entry in evidence):
+            return evidence
+        digest = saved["sha256"] if saved else media.checksum(handle)
+        if media.fingerprint(handle) == actual and probe_inputs() == inputs:
+            with self.db(self.analysis_database) as db:
+                db.execute("""INSERT INTO file_analysis(source,path,fingerprint,inputs,sha256,evidence,tested)
+                              VALUES (?,?,?,?,?,?,?) ON CONFLICT(source,path) DO UPDATE SET
+                              fingerprint=excluded.fingerprint,inputs=excluded.inputs,sha256=excluded.sha256,
+                              evidence=excluded.evidence,tested=excluded.tested,analyzed=unixepoch()""",
+                           (source, str(path), fingerprint, inputs, digest, json.dumps(evidence), int(dry)))
+        return evidence
+
     def inspect(self, source, root, path, dry, *, packed=None, torrent=None):
         display = f"{packed['archive']} :: {path}" if packed else str(path)
         manual = self.content_decision(source, display)
@@ -474,7 +522,8 @@ class Organizer:
                             if Path(name).suffix.lower() in self.subtitles and
                             (Path(name).stem == path.stem or Path(name).stem.startswith(path.stem + "."))]
                 try:
-                    evidence = media.inspect(handle, sidecars, **self.ocr)
+                    evidence = (media.inspect(handle, sidecars, **self.ocr) if packed else
+                                self.analyze(handle, source, path, actual, sidecars, dry))
                 except (subprocess.SubprocessError, ValueError, OSError):
                     evidence = [{"type": "unreadable", "confirmed": False}]
                 if media.fingerprint(handle) != actual:

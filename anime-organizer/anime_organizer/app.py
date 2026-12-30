@@ -205,6 +205,36 @@ def create_app(organizer=None, credentials=None, start_worker=True):
     def tasks(state: Organizer = Depends(auth)):
         return state.rows("SELECT * FROM tasks ORDER BY id DESC LIMIT 100")
 
+    @app.get("/api/tasks/history")
+    def task_history(q: str = "", offset: int = 0, state: Organizer = Depends(auth)):
+        return state.rows("""SELECT *, coalesce(finished,unixepoch())-started AS elapsed_seconds
+                             FROM tasks WHERE instr(lower('#' || id || ' ' || kind || ' ' || status || ' ' ||
+                             CASE kind WHEN 'scan' THEN 'varredura' WHEN 'inventory' THEN 'inventário'
+                             ELSE 'exportação' END || ' ' ||
+                             CASE status WHEN 'done' THEN 'concluído' WHEN 'failed' THEN 'falhou'
+                             WHEN 'running' THEN 'em andamento' WHEN 'queued' THEN 'na fila'
+                             ELSE 'ignorado' END || ' ' ||
+                             CASE WHEN dry THEN 'teste' ELSE '' END || ' ' || coalesce(detail,'')),?) > 0
+                             OR ?='' ORDER BY id DESC LIMIT 51 OFFSET ?""", (q.strip().lower(), q.strip(), max(0, offset)))
+
+    @app.get("/api/analysis")
+    def analysis_log(q: str = "", duplicates: bool = False, offset: int = 0,
+                     state: Organizer = Depends(auth)):
+        rows = state.rows("""SELECT a.source, a.path, a.sha256, a.tested, a.analyzed, f.destination,
+                             (SELECT count(*) FROM file_analysis WHERE sha256=a.sha256) AS matches
+                             FROM file_analysis a LEFT JOIN files f
+                             ON f.source=a.source AND f.path=a.path AND f.fingerprint=a.fingerprint
+                             WHERE (?='' OR instr(lower(a.path || ' ' || a.sha256 || ' ' ||
+                             coalesce(f.destination,'')),lower(?)) > 0)
+                             AND (NOT ? OR EXISTS(SELECT 1 FROM file_analysis b WHERE b.sha256=a.sha256
+                             AND (b.source!=a.source OR b.path!=a.path)))
+                             ORDER BY a.analyzed DESC, a.source, a.path LIMIT 51 OFFSET ?""",
+                          (q, q, duplicates, max(0, offset)))
+        labels = {str(root): f"Origem {number}" for number, root in enumerate(state.sources, 1)}
+        for row in rows:
+            row["origin"] = labels.get(row.pop("source"), "Origem anterior")
+        return rows
+
     @app.get("/api/approvals")
     def approvals(state: Organizer = Depends(auth)):
         return state.rows("SELECT id,source,path,suggestion,evidence,bytes,classification,context FROM files WHERE status='pending' ORDER BY id LIMIT 100")

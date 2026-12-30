@@ -72,3 +72,24 @@ A aplicação inicia uma simulação quando `DRY_RUN=true`. O painel
 revisões. A análise usa uma base SQLite temporária e guarda apenas o
 relatório e o estado da tarefa na base persistente. Cópias, extração de
 arquivos compactados, mudanças de regras e exportação RAG ficam bloqueadas.
+
+## Histórico e reaproveitamento da análise
+
+Em **Acompanhamento**, pesquise as execuções por número, tipo, status ou
+erro. Em **Arquivos analisados**, pesquise por caminho relativo, destino
+ou SHA-256. Clique no hash para localizar os registros iguais ou filtre
+a lista para mostrar apenas duplicados. O histórico descreve os arquivos
+no momento em que foram analisados e pode incluir origens já removidas.
+
+O SQLite em `/data` grava, por vídeo avulso analisado, o hash, a origem,
+o caminho e a evidência de mídia. O painel indica quando o resultado veio
+do TESTE. A primeira análise lê o arquivo inteiro para calcular o hash.
+Em novas varreduras, a aplicação reaproveita a análise quando os
+atributos do vídeo, as legendas associadas e os parâmetros de OCR
+coincidem. As regras de classificação e o plano de destino são avaliados
+novamente. A detecção de hashes iguais não remove arquivos.
+
+Preserve o mesmo PVC ou dataset de `/data` durante o upgrade. A tarefa
+interrompida volta à fila com o mesmo número. Ela enumera as origens de novo
+e reaproveita os resultados gravados antes da interrupção. Execuções de
+versões anteriores a 0.2.6 ainda não gravavam esse cache.
