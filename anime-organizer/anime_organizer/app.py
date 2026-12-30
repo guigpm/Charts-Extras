@@ -5,6 +5,7 @@ from pathlib import Path
 import hmac
 import json
 import os
+import sqlite3
 from threading import Event, Thread
 from typing import Literal
 import time
@@ -155,6 +156,14 @@ def create_app(organizer=None, credentials=None, start_worker=True):
                 runner.join(timeout=5)
 
     app = FastAPI(title="Mattioli Anime Organizer", lifespan=lifespan, docs_url=None, openapi_url=None)
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def sqlite_error(_request: Request, error: sqlite3.OperationalError):
+        code = getattr(error, "sqlite_errorcode", 0) & 0xff
+        if code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            raise error
+        return JSONResponse(status_code=503, headers={"Retry-After": "2"},
+                            content={"detail": "SQLite ocupado. Tente atualizar em alguns segundos."})
 
     def auth(request: Request, supplied: HTTPBasicCredentials = Depends(basic)):
         checks = [hmac.compare_digest(sha256(actual.encode()).digest(), sha256(expected.encode()).digest())

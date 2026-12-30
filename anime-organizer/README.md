@@ -130,3 +130,8 @@ Falhas HTTP de inventário, triagem e outras listas aparecem na seção
 afetada, com a rota e o status quando o servidor não envia JSON.
 O estado do modo TESTE é carregado separadamente. Consulte o traceback
 do pod para identificar a causa de um HTTP 500.
+
+O SQLite de Data usa WAL para permitir que o painel leia o último
+estado confirmado durante gravações. Use o PVC padrão ou um dataset
+local gravável. Uma disputa de escrita que esgote a espera retorna
+HTTP 503 em JSON nas rotas do painel.

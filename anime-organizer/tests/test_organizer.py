@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 from pathlib import Path
 import shutil
 import subprocess
@@ -236,6 +237,36 @@ class OrganizerTest(unittest.TestCase):
             self.assertEqual(client.post(route, auth=credentials, json={"enabled": True}).json(), {"dry_run": True})
             self.assertEqual(app.rows("SELECT dry FROM tasks WHERE id=?", (operational,))[0]["dry"], 1)
             self.assertTrue(self.organizer(dry=False).dry)
+
+    def test_dashboard_reads_committed_state_during_exclusive_write(self):
+        app = self.organizer()
+        credentials = ("admin", "test-only-credential")
+        routes = ("/api/content-decisions", "/api/simulation", "/api/approvals")
+        with TestClient(create_app(app, credentials, False)) as client, app.db() as writer:
+            self.assertEqual(writer.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            writer.execute("BEGIN EXCLUSIVE")
+            writer.execute("INSERT INTO content_decisions(source,path,category) VALUES ('test','a.mkv','unknown')")
+            for route in routes:
+                response = client.get(route, auth=credentials)
+                self.assertEqual(response.status_code, 200, route)
+            self.assertEqual(client.get(routes[0], auth=credentials).json(), [])
+            writer.commit()
+            self.assertEqual(len(client.get(routes[0], auth=credentials).json()), 1)
+
+    def test_sqlite_contention_returns_json_503(self):
+        app = self.organizer()
+        credentials = ("admin", "test-only-credential")
+        with app.db() as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            with sqlite3.connect(app.database, timeout=0) as other:
+                with self.assertRaises(sqlite3.OperationalError) as busy:
+                    other.execute("BEGIN IMMEDIATE")
+        with TestClient(create_app(app, credentials, False)) as client:
+            with patch.object(app, "rows", side_effect=busy.exception):
+                response = client.get("/api/content-decisions", auth=credentials)
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.headers["Retry-After"], "2")
+            self.assertIn("SQLite ocupado", response.json()["detail"])
 
     def test_current_task_api_reports_phase_path_progress_and_estimated_time(self):
         app = self.organizer(dry=True)

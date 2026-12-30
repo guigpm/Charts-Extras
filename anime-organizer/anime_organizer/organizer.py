@@ -177,6 +177,9 @@ class Organizer:
         self.archive_config = dict(extensions=sorted(self.videos | self.subtitles), max_bytes=archive_bytes,
                                    reserve=archive_reserve, timeout=archive_timeout)
         with self.db() as db:
+            journal_mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+            if journal_mode != "wal":
+                raise ValueError("SQLite Data must support WAL. Use a local PVC or dataset.")
             db.executescript(SCHEMA)
             migrations = {
                 "files": {"classification": "TEXT NOT NULL DEFAULT 'unknown'", "context": "TEXT NOT NULL DEFAULT '{}'",
