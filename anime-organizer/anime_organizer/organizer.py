@@ -6,7 +6,9 @@ from copy import copy
 from datetime import date
 from dataclasses import dataclass
 from functools import partial
+from hashlib import sha256
 import json
+import logging
 from pathlib import Path
 import os
 import sqlite3
@@ -21,6 +23,13 @@ from . import archive, media, triage
 
 DEFAULT_SCAN_WORKERS = 2
 MAX_SCAN_WORKERS = 16
+WRITE_RETRY_DELAY = 3
+WRITE_ATTEMPTS = 3
+LOG = logging.getLogger(__name__)
+
+
+def sqlite_busy(error):
+    return (getattr(error, "sqlite_errorcode", 0) & 0xff) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -136,6 +145,7 @@ class Organizer:
         self.progress = TaskProgress()
         self.database = Path(data) / "organizer.sqlite3"
         self.analysis_database = self.database
+        self.deferred_root = self.database.parent / "pending-analysis"
         self.sources = [Path(path) for path in sources]
         self.library = Path(library)
         self.knowledge = Path(knowledge) if knowledge else None
@@ -186,6 +196,7 @@ class Organizer:
                           "packed": "TEXT"},
                 "history": {"detail": "TEXT"},
                 "inventory": {"sha256": "TEXT"},
+                "file_analysis": {"saved_ns": "INTEGER NOT NULL DEFAULT 0"},
                 "tasks": {"finished": "INTEGER", "resumes": "INTEGER NOT NULL DEFAULT 0"},
                 "rules": {"active": "INTEGER NOT NULL DEFAULT 1", "origin": "INTEGER", "created": "INTEGER",
                           "applied": "INTEGER NOT NULL DEFAULT 0", "priority": "INTEGER NOT NULL DEFAULT 0"},
@@ -202,14 +213,88 @@ class Organizer:
                 db.execute("UPDATE tasks SET dry=1 WHERE kind='scan' AND status='queued'")
 
     @contextmanager
-    def db(self, database=None):
-        db = sqlite3.connect(database or self.database, timeout=15)
+    def db(self, database=None, *, timeout=15):
+        db = sqlite3.connect(database or self.database, timeout=timeout)
         db.row_factory = sqlite3.Row
         try:
             with db:
                 yield db
         finally:
             db.close()
+
+    def write_statement(self, sql, parameters, *, database=None, attempts=WRITE_ATTEMPTS):
+        for attempt in range(attempts):
+            try:
+                with self.db(database, timeout=0 if attempts == 1 else 0.25) as db:
+                    db.execute(sql, parameters)
+                return
+            except sqlite3.OperationalError as error:
+                if not sqlite_busy(error) or attempt + 1 == attempts:
+                    raise
+                time.sleep(WRITE_RETRY_DELAY)
+
+    def deferred_directory(self, source, path):
+        key = sha256(json.dumps([source, str(path)]).encode()).hexdigest()
+        return self.deferred_root / key
+
+    def save_analysis(self, entry, *, attempts=WRITE_ATTEMPTS):
+        self.write_statement("""INSERT INTO file_analysis
+                             (source,path,fingerprint,inputs,sha256,evidence,tested,analyzed,saved_ns)
+                             VALUES (:source,:path,:fingerprint,:inputs,:sha256,:evidence,:tested,
+                                     :saved_ns / 1000000000,:saved_ns)
+                             ON CONFLICT(source,path) DO UPDATE SET
+                             fingerprint=excluded.fingerprint,inputs=excluded.inputs,sha256=excluded.sha256,
+                             evidence=excluded.evidence,tested=excluded.tested,analyzed=excluded.analyzed,
+                             saved_ns=excluded.saved_ns WHERE excluded.saved_ns > file_analysis.saved_ns""",
+                             entry, database=self.analysis_database, attempts=attempts)
+
+    def defer_analysis(self, entry):
+        directory = self.deferred_directory(entry["source"], entry["path"])
+        filename = entry["sha256"] + ".json"
+        payload = json.dumps(entry).encode()
+        media.publish(self.deferred_root.parent, (self.deferred_root.name, directory.name, filename),
+                      lambda handle: handle.write(payload), replace=True)
+        LOG.warning("SQLite ocupado. Resultado de análise adiado: %s", entry["sha256"])
+
+    def deferred_entries(self, paths):
+        for item in paths:
+            try:
+                path = item.relative_to(self.deferred_root.parent)
+                with media.regular(self.deferred_root.parent, path) as handle:
+                    entry = json.load(handle)
+                if (item.parent != self.deferred_directory(entry["source"], entry["path"])
+                        or item.name != entry["sha256"] + ".json"):
+                    raise ValueError("Invalid pending analysis identity")
+            except (OSError, ValueError, TypeError, KeyError):
+                LOG.warning("Não foi possível ler um resultado de análise pendente.")
+                continue
+            yield item, entry
+
+    def replay_deferred_analysis(self):
+        for item, entry in self.deferred_entries(self.deferred_root.glob("*/*.json")):
+            root = Path(entry["source"])
+            if root not in self.sources:
+                continue
+            try:
+                with media.regular(root, Path(entry["path"])) as handle:
+                    current = json.dumps(media.fingerprint(handle))
+            except FileNotFoundError:
+                current = None
+            except (OSError, ValueError):
+                continue
+            if current == entry["fingerprint"]:
+                try:
+                    self.save_analysis(entry, attempts=1)
+                except sqlite3.OperationalError as error:
+                    if sqlite_busy(error):
+                        return
+                    raise
+            item.unlink(missing_ok=True)
+            try:
+                item.parent.rmdir()
+            except OSError:
+                pass
+            return
 
     def rows(self, sql, args=()):
         with self.db() as db:
@@ -284,14 +369,14 @@ class Organizer:
         with self.db() as db:
             db.execute("UPDATE tasks SET status=?, detail=?, finished=unixepoch() WHERE id=?", (status, detail, task["id"]))
         self.progress.finish(status)
+        return True
 
     def record(self, root, path, category, reason, evidence=None):
-        with self.db() as db:
-            db.execute("""INSERT INTO downloads(source,path,category,reason,evidence)
-                          VALUES (?,?,?,?,?) ON CONFLICT(source,path) DO UPDATE SET
-                          category=excluded.category,reason=excluded.reason,evidence=excluded.evidence,
-                          updated=unixepoch()""",
-                       (str(root), str(path), category, reason, json.dumps(evidence or {})))
+        self.write_statement("""INSERT INTO downloads(source,path,category,reason,evidence)
+                             VALUES (?,?,?,?,?) ON CONFLICT(source,path) DO UPDATE SET
+                             category=excluded.category,reason=excluded.reason,evidence=excluded.evidence,
+                             updated=unixepoch()""",
+                             (str(root), str(path), category, reason, json.dumps(evidence or {})))
 
     def classify_content(self, source, path, category):
         with self.db() as db:
@@ -617,6 +702,12 @@ class Organizer:
                 "SELECT * FROM file_analysis WHERE source=? AND path=? AND fingerprint=?",
                 (source, str(path), fingerprint),
             ).fetchone()
+        queued = [entry for _, entry in self.deferred_entries(self.deferred_directory(source, path).glob("*.json"))
+                  if entry["fingerprint"] == fingerprint]
+        if queued:
+            latest = max(queued, key=lambda entry: entry["saved_ns"])
+            if saved is None or latest["saved_ns"] > saved["saved_ns"]:
+                saved = latest
         digest = saved["sha256"] if saved else media.checksum(handle)
         match = self.library_match(handle, actual, digest)
         if saved and (saved["inputs"] == inputs or (not saved["inputs"] and dry and match and not sidecars)):
@@ -629,12 +720,14 @@ class Organizer:
             evidence = media.inspect(handle, sidecars, **self.ocr)
         if (not any(entry["type"] == "unreadable" for entry in evidence)
                 and media.fingerprint(handle) == actual and (not inputs or probe_inputs() == inputs)):
-            with self.db(self.analysis_database) as db:
-                db.execute("""INSERT INTO file_analysis(source,path,fingerprint,inputs,sha256,evidence,tested)
-                              VALUES (?,?,?,?,?,?,?) ON CONFLICT(source,path) DO UPDATE SET
-                              fingerprint=excluded.fingerprint,inputs=excluded.inputs,sha256=excluded.sha256,
-                              evidence=excluded.evidence,tested=excluded.tested,analyzed=unixepoch()""",
-                           (source, str(path), fingerprint, inputs, digest, json.dumps(evidence), int(dry)))
+            result = dict(source=source, path=str(path), fingerprint=fingerprint, inputs=inputs,
+                          sha256=digest, evidence=json.dumps(evidence), tested=int(dry), saved_ns=time.time_ns())
+            try:
+                self.save_analysis(result)
+            except sqlite3.OperationalError as error:
+                if not sqlite_busy(error):
+                    raise
+                self.defer_analysis(result)
         return evidence, match
 
     def inspect(self, source, root, path, dry, *, packed=None, torrent=None):

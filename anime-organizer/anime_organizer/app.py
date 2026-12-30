@@ -4,6 +4,7 @@ from hashlib import sha256
 from pathlib import Path
 import hmac
 import json
+import logging
 import os
 import sqlite3
 from threading import Event, Thread
@@ -18,7 +19,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from .organizer import MAX_SCAN_WORKERS, Organizer
+from .organizer import MAX_SCAN_WORKERS, Organizer, sqlite_busy
 from .media import safe_component
 from .torrents import TorrentInventory
 from .metadata import MetadataSources
@@ -133,14 +134,18 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         def worker():
             next_scan = next_export = time.monotonic()
             while not stop.is_set():
-                now = time.monotonic()
-                if interval and now >= next_scan:
-                    state.enqueue("scan")
-                    next_scan = now + interval
-                if state.knowledge and not state.dry and export_interval and now >= next_export:
-                    state.enqueue("export")
-                    next_export = now + export_interval
-                state.step()
+                try:
+                    now = time.monotonic()
+                    if interval and now >= next_scan:
+                        state.enqueue("scan")
+                        next_scan = now + interval
+                    if state.knowledge and not state.dry and export_interval and now >= next_export:
+                        state.enqueue("export")
+                        next_export = now + export_interval
+                    if not state.step():
+                        state.replay_deferred_analysis()
+                except (OSError, sqlite3.Error):
+                    logging.getLogger(__name__).exception("Falha no processamento da fila do Anime Organizer.")
                 stop.wait(1)
 
         runner = Thread(target=worker, daemon=True)
@@ -159,8 +164,7 @@ def create_app(organizer=None, credentials=None, start_worker=True):
 
     @app.exception_handler(sqlite3.OperationalError)
     async def sqlite_error(_request: Request, error: sqlite3.OperationalError):
-        code = getattr(error, "sqlite_errorcode", 0) & 0xff
-        if code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+        if not sqlite_busy(error):
             raise error
         return JSONResponse(status_code=503, headers={"Retry-After": "2"},
                             content={"detail": "SQLite ocupado. Tente atualizar em alguns segundos."})

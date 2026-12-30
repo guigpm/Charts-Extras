@@ -135,3 +135,12 @@ O SQLite de Data usa WAL para permitir que o painel leia o último
 estado confirmado durante gravações. Use o PVC padrão ou um dataset
 local gravável. Uma disputa de escrita que esgote a espera retorna
 HTTP 503 em JSON nas rotas do painel.
+
+Resultados de análise repetem a gravação até três vezes, com intervalo de
+três segundos para SQLITE_BUSY/LOCKED. Se o banco continuar ocupado,
+o resultado vai para `pending-analysis/<identidade>/<sha256>.json` em
+Data. O processo retoma a fila depois das tarefas normais. Uma varredura
+pode reaproveitar a análise pendente antes de sua importação. O nome usa
+o hash do vídeo e a pasta distingue origens e caminhos de cópias iguais.
+A fila guarda o resultado de análise, sem reproduzir aprovações, cópias,
+exportações ou transações com outras alterações relacionadas.

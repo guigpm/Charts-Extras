@@ -253,6 +253,36 @@ class OrganizerTest(unittest.TestCase):
             writer.commit()
             self.assertEqual(len(client.get(routes[0], auth=credentials).json()), 1)
 
+    def test_analysis_retries_then_spools_by_sha_and_replays_after_restart(self):
+        app = self.organizer()
+        evidence = [{"type": "internal", "confirmed": True}]
+        with app.db() as writer, media.regular(self.source, Path(self.original.name)) as video:
+            writer.execute("BEGIN IMMEDIATE")
+            with patch("anime_organizer.organizer.time.sleep") as wait:
+                with patch("anime_organizer.media.inspect", return_value=evidence):
+                    result, _ = app.analyze(video, str(self.source), Path(self.original.name),
+                                            media.fingerprint(video), [], True)
+            self.assertEqual(result, evidence)
+            self.assertEqual([call.args for call in wait.call_args_list], [(3,), (3,)])
+            self.assertEqual(app.rows("SELECT * FROM file_analysis"), [])
+            app.replay_deferred_analysis()
+        queued = list(app.deferred_root.glob("*/*.json"))
+        with self.original.open("rb") as video:
+            self.assertEqual(queued[0].stem, media.checksum(video))
+
+        app = self.organizer()
+        with media.regular(self.source, Path(self.original.name)) as video:
+            with patch("anime_organizer.media.inspect") as probe, patch("anime_organizer.media.checksum") as checksum:
+                result, _ = app.analyze(video, str(self.source), Path(self.original.name),
+                                        media.fingerprint(video), [], True)
+                probe.assert_not_called()
+                checksum.assert_not_called()
+        self.assertEqual(result, evidence)
+        app.replay_deferred_analysis()
+        self.assertFalse(queued[0].exists())
+        self.assertEqual(app.rows("SELECT sha256,tested FROM file_analysis"),
+                         [{"sha256": queued[0].stem, "tested": 1}])
+
     def test_sqlite_contention_returns_json_503(self):
         app = self.organizer()
         credentials = ("admin", "test-only-credential")
