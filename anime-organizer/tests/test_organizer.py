@@ -286,6 +286,25 @@ class OrganizerTest(unittest.TestCase):
             self.assertEqual((manual[0]["operation"], manual[0]["task"]), ("manual", None))
             self.assertEqual(client.get("/api/logs?task=999", auth=credentials).json(), [])
 
+    def test_home_recent_additions_only_returns_ten_real_copies(self):
+        app = self.organizer()
+        with app.db() as db:
+            for number in range(12):
+                detail = json.dumps({"destination": f"Anime/Season 01/Anime - S01E{number:02}.mkv",
+                                     "season": 1, "episode": number})
+                db.execute("INSERT INTO history(event,detail) VALUES ('organized',?)", (detail,))
+            for event in ("duplicate", "replaced", "awaiting_review", "planned"):
+                db.execute("INSERT INTO history(event,detail) VALUES (?,?)",
+                           (event, '{"destination":"Unrelated/video.mkv"}'))
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(app, credentials, False)) as client:
+            self.assertEqual(client.get("/api/library/recent-additions").status_code, 401)
+            response = client.get("/api/library/recent-additions", auth=credentials)
+            self.assertEqual(response.status_code, 200)
+            rows = response.json()
+            self.assertEqual([row["episode"] for row in rows], list(range(11, 1, -1)))
+            self.assertTrue(all(row["title"] == "Anime" for row in rows))
+
     def test_log_status_filter_distinguishes_pending_review_and_not_copied(self):
         app = self.organizer(dry=False)
         app.min_bytes = 2

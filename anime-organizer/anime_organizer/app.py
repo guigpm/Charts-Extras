@@ -234,6 +234,20 @@ def create_app(organizer=None, credentials=None, start_worker=True):
     def library(state: Organizer = Depends(auth)):
         return state.rows("SELECT id,destination,bytes,status,updated,evidence FROM files WHERE destination IS NOT NULL ORDER BY destination LIMIT 500")
 
+    @app.get("/api/library/recent-additions")
+    def recent_additions(state: Organizer = Depends(auth)):
+        rows = state.rows("""SELECT created, json_extract(detail,'$.title') AS title,
+                             json_extract(detail,'$.destination') AS destination,
+                             json_extract(detail,'$.season') AS season,
+                             json_extract(detail,'$.episode') AS episode
+                             FROM history WHERE event='organized'
+                             AND json_extract(detail,'$.destination') IS NOT NULL
+                             ORDER BY id DESC LIMIT 10""")
+        for row in rows:
+            if not row["title"] and row["destination"]:
+                row["title"] = Path(row["destination"]).parts[0]
+        return rows
+
     @app.post("/api/scan/test-mode")
     def set_test_mode(settings: TestModeSettings, state: Organizer = Depends(auth)):
         try:

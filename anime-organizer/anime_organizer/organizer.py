@@ -231,6 +231,7 @@ class Organizer:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
             db.execute("CREATE INDEX IF NOT EXISTS inventory_sha256 ON inventory(sha256)")
             db.execute("CREATE INDEX IF NOT EXISTS history_task_event ON history(task,event,id)")
+            db.execute("CREATE INDEX IF NOT EXISTS history_recent_additions ON history(id) WHERE event='organized'")
             db.execute("DELETE FROM metadata_lookup_cache WHERE expires_at<=unixepoch()")
             db.execute("UPDATE rules SET created=updated WHERE created IS NULL")
             db.execute("UPDATE tasks SET status='queued',resumes=resumes+1 WHERE status='running'")

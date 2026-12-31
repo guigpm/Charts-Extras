@@ -75,7 +75,7 @@ arquivos compactados, mudanças de regras e exportação RAG ficam bloqueadas.
 
 ## Histórico e reaproveitamento da análise
 
-Em **Acompanhamento**, pesquise as execuções por número, tipo, status ou
+Em **Análise**, pesquise as execuções por número, tipo, status ou
 erro. Em **Arquivos analisados**, pesquise por caminho relativo, destino
 ou SHA-256. Clique no hash para localizar os registros iguais ou filtre
 a lista para mostrar apenas duplicados. O histórico descreve os arquivos
@@ -203,7 +203,7 @@ maiúsculas e minúsculas. A exclusão vale em qualquer nível das origens,
 inclui as subpastas e se aplica à próxima varredura ou retomada.
 A lista vazia desativa as exclusões configuradas.
 
-Em **Acompanhamento → Fila**, use **Remover da fila** para cancelar
+Em **Análise → Fila**, use **Remover da fila** para cancelar
 uma tarefa pendente. O histórico registra o cancelamento. Tarefas
 em execução continuam até terminar.
 
@@ -247,3 +247,7 @@ análise**, **Aguardando revisão**, **Não copiado**, **Já na biblioteca**,
 daquela execução. **Substituído** exige um registro de sobrescrita e está
 reservado para esse caso. A política de cópia continua sem sobrescrever
 episódios existentes.
+
+O **Início** mostra as dez últimas cópias realmente adicionadas à
+biblioteca. Progresso, fila, prévia de TESTE, histórico e busca dos
+arquivos analisados ficam na aba **Análise**.

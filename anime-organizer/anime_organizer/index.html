@@ -12,7 +12,8 @@
   <aside class="sidebar">
     <div class="brand"><span class="brand-mark" aria-hidden="true">AO</span><span>Mattioli<br>Anime Organizer</span></div>
     <nav class="nav nav-pills flex-column gap-2" role="tablist" aria-label="Navegação do aplicativo">
-      <button class="nav-link active" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#overview" aria-selected="true">Acompanhamento</button>
+      <button class="nav-link active" type="button" role="tab" data-bs-toggle="pill" id="home-tab" data-bs-target="#home" aria-controls="home" aria-selected="true">Início</button>
+      <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" id="analysis-tab" data-bs-target="#overview" aria-controls="overview">Análise</button>
       <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#review">Triagem</button>
       <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#collection">Biblioteca</button>
       <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" id="logs-tab" data-bs-target="#logs" aria-controls="logs">Logs</button>
@@ -22,15 +23,21 @@
   <main>
     <header class="top">
       <div><h1>Painel de organização</h1><div id="status" class="text-body-secondary" role="status"></div></div>
-      <div class="d-flex flex-wrap gap-2">
-        <button class="btn btn-outline-secondary" type="button" data-op="/api/tasks/scan" data-operational hidden>Varrer origens</button>
-        <button class="btn btn-primary" type="button" data-op="/api/tasks/dry-run">Executar teste</button>
-        <button class="btn btn-outline-secondary" type="button" id="refresh">Atualizar</button>
-      </div>
     </header>
     <div id="notice" class="alert alert-secondary" role="status"></div>
     <div class="tab-content">
-      <div class="tab-pane active show" id="overview" role="tabpanel">
+      <div class="tab-pane active show" id="home" role="tabpanel" aria-labelledby="home-tab">
+        <section class="panel">
+          <h2>Últimos adicionados</h2>
+          <div id="recent-additions" aria-live="polite"></div>
+        </section>
+      </div>
+      <div class="tab-pane" id="overview" role="tabpanel" aria-labelledby="analysis-tab">
+        <div class="d-flex flex-wrap gap-2 mb-3">
+          <button class="btn btn-outline-secondary" type="button" data-op="/api/tasks/scan" data-operational hidden>Varrer origens</button>
+          <button class="btn btn-primary" type="button" data-op="/api/tasks/dry-run">Executar teste</button>
+          <button class="btn btn-outline-secondary" type="button" id="refresh">Atualizar</button>
+        </div>
         <section class="panel job-panel" aria-labelledby="current-job">
           <div class="d-flex align-items-start justify-content-between gap-2">
             <div><h2 id="current-job">Tarefa atual</h2><p id="job-phase" class="text-body-secondary">Consultando tarefas…</p></div>
@@ -572,6 +579,35 @@ function duration(seconds) {
 function localDate(epoch) {
   return epoch ? new Date(epoch * 1000).toLocaleString('pt-BR') : '—';
 }
+let recentRequest = 0;
+async function loadRecentAdditions() {
+  const list = byId('recent-additions');
+  const current = ++recentRequest;
+  try {
+    const rows = await api('/api/library/recent-additions');
+    if (current !== recentRequest) return;
+    list.replaceChildren();
+    if (!rows.length) {
+      element('p', 'Nenhuma cópia registrada na biblioteca.', list).className = 'text-body-secondary mb-0';
+      return;
+    }
+    for (const record of rows) {
+      const row = element('article', '', list);
+      row.className = 'py-2 border-bottom';
+      const episode = record.season == null || record.episode == null ? '' :
+        ' · T' + record.season + ' E' + record.episode;
+      element('strong', (record.title || record.destination) + episode, row);
+      element('div', record.destination, row).className = 'text-break';
+      element('small', localDate(record.created), row).className = 'text-body-secondary';
+    }
+  } catch (error) {
+    if (current !== recentRequest) return;
+    list.replaceChildren();
+    element('p', error.message, list).className = 'text-body-secondary mb-0';
+  }
+}
+byId('home-tab').addEventListener('shown.bs.tab', loadRecentAdditions);
+
 function runLine(row, parent) {
   element('strong', '#' + row.id + ' · ' + (row.dry ? 'Teste' : jobKinds[row.kind] || row.kind), parent);
   const details = [jobStates[row.status] || row.status, localDate(row.started), duration(row.elapsed_seconds)];
@@ -737,7 +773,7 @@ async function refreshProgress() {
     else progress.setAttribute('aria-valuenow', percent);
     if (task && !running && lastFinished !== task.id) {
       lastFinished = task.id;
-      await Promise.all([loadHistory(), loadAnalysis(), loadSimulation()]);
+      await Promise.all([loadHistory(), loadAnalysis(), loadSimulation(), loadRecentAdditions()]);
       await refreshQueue();
     }
   } catch(error) {
@@ -747,11 +783,11 @@ async function refreshProgress() {
   }
 }
 async function act(path, body={}) {
-  try { await api(path, body); await refresh(); await loadSimulation(); byId('notice').textContent = path === '/api/content-decisions' ? 'Classificação salva. Faça uma nova varredura para atualizar a fila operacional.' : 'Operação registrada.'; }
+  try { await api(path, body); await Promise.all([refresh(), loadSimulation(), loadRecentAdditions()]); byId('notice').textContent = path === '/api/content-decisions' ? 'Classificação salva. Faça uma nova varredura para atualizar a fila operacional.' : 'Operação registrada.'; }
   catch(error){byId('notice').textContent = error.message;}
 }
 document.querySelectorAll('[data-op]').forEach(button => button.onclick = () => act(button.dataset.op));
-byId('refresh').onclick = () => Promise.all([refresh(),loadSimulation(),loadHistory(),loadAnalysis()]).catch(error => byId('notice').textContent = error.message);
+byId('refresh').onclick = () => Promise.all([refresh(),loadSimulation(),loadHistory(),loadAnalysis(),loadRecentAdditions()]).catch(error => byId('notice').textContent = error.message);
 byId('toggle-test-mode').onclick = async event => {
   const button = event.currentTarget;
   const enabled = button.dataset.enabled !== 'true';
