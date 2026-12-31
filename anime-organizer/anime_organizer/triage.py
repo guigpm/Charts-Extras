@@ -76,6 +76,23 @@ def media_name(path):
     return body, normalized(group[1]) if group else "", parsed
 
 
+def review_group(path, category, videos):
+    """Suggest a review queue without changing the item's classification."""
+    if category in {"anime_movie", "non_anime_movie"}:
+        return "movie"
+    if category in {"anime_episode", "anime_special"}:
+        return "anime"
+    path = Path(path.rsplit(" :: ", 1)[-1])
+    if category != "unknown" or path.suffix.casefold() not in videos:
+        return "other"
+    body, _, parsed = media_name(path)
+    if parsed.get("episode") is not None or parsed.get("kind") in {"ova", "oad", "special"}:
+        return "anime"
+    if parsed.get("kind") == "movie" or re.search(r"(?:[.(\[]|\s)(?:19|20)\d{2}(?=$|[.)\] _-])", body):
+        return "movie"
+    return "other"
+
+
 def classify(path, videos, subtitles, excluded):
     name = path.name.casefold()
     if name.endswith((".!qb", ".part", ".partial", ".crdownload")):

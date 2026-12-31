@@ -24,7 +24,7 @@ from .organizer import MAX_SCAN_WORKERS, Organizer, sqlite_busy
 from .media import safe_component
 from .torrents import TorrentInventory
 from .metadata import MetadataSources
-from .triage import media_name
+from .triage import media_name, review_group
 
 
 basic = HTTPBasic()
@@ -228,7 +228,9 @@ def create_app(organizer=None, credentials=None, start_worker=True):
 
     @app.get("/api/simulation")
     def simulation(offset: int = 0, state: Organizer = Depends(auth)):
-        return state.simulation_report(max(0, offset))
+        report = state.simulation_report(max(0, offset))
+        add_review_groups(report["items"], state)
+        return report
 
     @app.get("/api/animes")
     def library(state: Organizer = Depends(auth)):
@@ -340,9 +342,15 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             row["origin"] = labels.get(row.pop("source"), "Origem anterior")
         return rows
 
+    def add_review_groups(rows, state):
+        for row in rows:
+            category = row["manual_category"] or row["category"]
+            row["review_group"] = review_group(row["path"], category, state.videos)
+        return rows
+
     @app.get("/api/approvals")
     def approvals(state: Organizer = Depends(auth)):
-        rows = state.rows("""SELECT f.id,f.source,f.path,f.suggestion,f.evidence,f.bytes,f.classification,f.context,
+        rows = state.rows("""SELECT f.id,f.source,f.path,f.suggestion,f.evidence,f.bytes,f.classification,f.classification AS category,f.context,
                                     c.category AS manual_category
                              FROM files f LEFT JOIN content_decisions c ON c.source=f.source AND c.path=f.path
                              WHERE f.status='pending' ORDER BY f.id LIMIT 100""")
@@ -351,14 +359,15 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             context = json.loads(row["context"])
             decision = state.apply_library_pattern(Path(row["path"]), json.loads(row["suggestion"]), context, patterns)
             row.update(suggestion=json.dumps(decision), context=json.dumps(context))
-        return rows
+        return add_review_groups(rows, state)
 
     @app.get("/api/downloads")
     def downloads(offset: int = 0, category: str = "", state: Organizer = Depends(auth)):
-        return state.rows("""SELECT d.source,d.path,d.category,d.reason,d.evidence,c.category AS manual_category
+        rows = state.rows("""SELECT d.source,d.path,d.category,d.reason,d.evidence,c.category AS manual_category
                              FROM downloads d LEFT JOIN content_decisions c ON c.source=d.source AND c.path=d.path
                              WHERE ?='' OR d.category=? ORDER BY d.updated DESC,d.path LIMIT 100 OFFSET ?""",
                           (category, category, max(0, offset)))
+        return add_review_groups(rows, state)
 
     @app.get("/api/metadata/settings")
     def get_metadata_settings(request: Request, state: Organizer = Depends(auth)):

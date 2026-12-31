@@ -270,3 +270,9 @@ aplica a exclusão à pasta inteira nessa origem. Em **Inclusões e exclusões**
 use **Remover da lista de ignorados** para desfazer e execute nova varredura.
 A exclusão não remove nada da origem nem da biblioteca. As regras manuais
 por nome de pasta continuam configuráveis em **Configuração → Varredura**.
+
+A aba **Triagem** separa possíveis animes (episódios e especiais), possíveis
+filmes e itens indefinidos, inclusive nos resultados de TESTE. A decisão
+manual tem prioridade. Na ausência dela, a indicação usa os dados da
+varredura e sinais do nome do arquivo, como numeração de episódio, marcador
+de filme e ano. A seção sugerida não aprova a cópia.

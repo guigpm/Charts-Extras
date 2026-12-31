@@ -82,7 +82,11 @@
       <div class="tab-pane" id="review" role="tabpanel">
         <section class="panel" data-test-hidden><h2>Central de Resolução</h2><div id="approvals"></div></section>
         <section class="panel"><h2>Inclusões e exclusões</h2><div id="content-decisions"></div></section>
-        <section class="panel"><h2>Downloads</h2><div id="downloads"></div></section>
+        <section class="panel" data-test-hidden><h2>Downloads</h2><div id="downloads"></div></section>
+        <section class="panel" id="test-triage" hidden><h2>Triagem do TESTE</h2>
+          <div id="test-triage-items"></div>
+          <button type="button" class="btn btn-outline-secondary" id="test-triage-more" hidden>Ver mais resultados</button>
+        </section>
       </div>
       <div class="tab-pane" id="collection" role="tabpanel">
         <section class="panel"><div class="d-flex justify-content-between gap-2 flex-wrap"><h2>Inventário</h2>
@@ -349,12 +353,33 @@ function contentControls(row, parent) {
   };
   metadataLookup(row,parent);
 }
+function reviewGroups(container) {
+  const groups = {};
+  container.replaceChildren();
+  for (const [key, label] of [['anime','Possíveis animes (episódios e especiais)'],
+                               ['movie','Possíveis filmes'], ['other','Outros e indefinidos']]) {
+    const group = element('section','',container);
+    group.hidden = true;
+    group.className = 'mt-3';
+    element('h3',label,group).className = 'h5';
+    groups[key] = group;
+  }
+  return groups;
+}
+
+function reviewCard(groups, row) {
+  const section = groups[row.review_group] || groups.other;
+  section.hidden = false;
+  return element('article','',section);
+}
+
 async function refresh() {
   const status = await api('/api/status');
   const toggle = byId('toggle-test-mode');
   toggle.dataset.enabled = String(status.dry_run);
   toggle.textContent = status.dry_run ? 'Desativar TESTE' : 'Ativar TESTE';
   toggle.disabled = false;
+  byId('test-triage').hidden = !status.dry_run;
   const counts = status.files.map(row => row.status + ' ' + row.count).join(' · ');
   document.querySelectorAll('[data-operational],[data-test-hidden]').forEach(node => node.hidden = status.dry_run);
   byId('status').textContent = (status.dry_run ? 'TESTE ativo · sem cópias'  : 'Gravação habilitada') + (counts ? ' · ' + counts : '');
@@ -368,8 +393,9 @@ async function refresh() {
   const [pending, library, tasks, downloads, inventory, rules, decisions] =
     results.map(result => result.status === 'fulfilled' ? result.value : []);
   for (const id of ['approvals','library','tasks','downloads','inventory','rules','content-decisions']) byId(id).replaceChildren();
+  const approvalGroups = reviewGroups(byId('approvals'));
   for (const row of (status.dry_run ? [] : pending)) {
-    const card = element('article', '', byId('approvals'));
+    const card = reviewCard(approvalGroups, row);
     element('p', row.path, card);
     element('small', row.classification, card);
     contentControls({...row, category:row.classification},card);
@@ -491,12 +517,13 @@ async function refresh() {
       restore.onclick = () => act('/api/content-decisions',{source:row.source,path:row.path,category:'unknown'});
     } else contentControls(row,card);
   }
+  const downloadGroups = reviewGroups(byId('downloads'));
   for (const row of downloads) {
-    const card = element('article','',byId('downloads'));
+    const card = reviewCard(downloadGroups, row);
     element('p',row.category+' · '+row.path+' · '+row.reason,card);
     if (!status.dry_run) contentControls(row,card);
     if (row.category === 'archive' && row.reason !== 'archive_members_reviewed') {
-      element('p',row.path+' · '+row.reason,byId('approvals'));
+      element('p',row.path+' · '+row.reason,reviewCard(approvalGroups, row));
     }
   }
   for (const row of inventory) element('p',row.path,byId('inventory'));
@@ -523,6 +550,7 @@ async function refresh() {
 let simulationOffset = 0;
 let simulationTask = null;
 let simulationTimer;
+let testReviewGroups;
 const resultStatus = {planned_copy:'Cópia prevista', review:'Revisar', blocked:'Bloqueado',
                       excluded:'Sem cópia', unchanged:'Sem alteração'};
 const resultReason = {candidate_in_library:'Já na biblioteca · amostras iguais', already_in_library:'Já está na biblioteca · SHA-256 igual',approval_required:'Requer aprovação', confirmed_active_rule:'Regra ativa e legenda confirmada',
@@ -539,7 +567,11 @@ async function loadSimulation(append=false) {
     report = await api('/api/simulation');
   }
   const list = byId('simulation-items');
-  if (!append) { list.replaceChildren(); simulationOffset = 0; }
+  if (!append || !testReviewGroups) {
+    list.replaceChildren();
+    testReviewGroups = reviewGroups(byId('test-triage-items'));
+    simulationOffset = 0;
+  }
   const task = report.task;
   simulationTask = task?.id;
   const summary = report.summary.map(row => (resultStatus[row.status] || row.status) + ' ' + row.count).join(' · ');
@@ -552,16 +584,24 @@ async function loadSimulation(append=false) {
     if (row.destination) element('p',(row.reason === 'already_in_library' ? 'Já na biblioteca: ' : row.reason === 'candidate_in_library' ? 'Já na biblioteca por amostra: ' : 'Destino previsto: ') + row.destination,card);
     element('small',resultReason[row.reason] || row.reason,card);
     showFolderMatches(row.folder_matches, card);
-    if (row.status !== 'unchanged') contentControls(row,card);
+    if (row.status !== 'unchanged') {
+      contentControls(row,card);
+      const review = reviewCard(testReviewGroups,row);
+      element('p',row.path,review);
+      element('small',resultReason[row.reason] || row.reason,review);
+      contentControls(row,review);
+    }
   }
   simulationOffset += report.items.length;
   const total = report.summary.reduce((sum,row) => sum + row.count,0);
   byId('simulation-more').hidden = simulationOffset >= total;
+  byId('test-triage-more').hidden = simulationOffset >= total;
   if (task && ['queued','running'].includes(task.status)) {
     simulationTimer = setTimeout(() => loadSimulation().catch(() => {}), 2000);
   }
 }
 byId('simulation-more').onclick = () => loadSimulation(true).catch(error => byId('notice').textContent = error.message);
+byId('test-triage-more').onclick = byId('simulation-more').onclick;
 const jobKinds = {scan:'Varredura', inventory:'Inventário', export:'Exportação'};
 const jobStates = {queued:'Na fila', running:'Em andamento', done:'Concluído', failed:'Falhou', skipped:'Ignorado', cancelled:'Cancelada'};
 

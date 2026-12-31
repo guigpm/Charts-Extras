@@ -857,6 +857,31 @@ class OrganizerTest(unittest.TestCase):
             self.assertIn(path, {row["path"] for row in client.get("/api/approvals", auth=credentials).json()})
             self.assertEqual(list(self.library.iterdir()), [])
 
+    def test_review_groups_distinguish_episode_movie_and_unknown(self):
+        example = {
+            "[BakeSubs] Kami no Tou Ouji no Kikan - 25 [1080p][1D17E9CE].mkv": "anime",
+            "Anime S01E02.mkv": "anime",
+            "Anime - OVA.mkv": "anime",
+            "Anime - Movie.mkv": "movie",
+            "Filme (2024).mkv": "movie",
+            "Sem pistas.mkv": "other",
+        }
+        for filename in example:
+            (self.source / filename).write_bytes(b"synthetic")
+        app = self.organizer()
+        app.enqueue("scan")
+        app.step()
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(app, credentials, False)) as client:
+            report = client.get("/api/simulation", auth=credentials).json()
+            groups = {row["path"]: row["review_group"] for row in report["items"]}
+            self.assertEqual({path: groups[path] for path in example}, example)
+            app.classify_content(str(self.source), "Sem pistas.mkv", "anime_movie")
+            report = client.get("/api/simulation", auth=credentials).json()
+            row = next(row for row in report["items"] if row["path"] == "Sem pistas.mkv")
+            self.assertEqual((row["review_group"], row["category"]), ("movie", "unknown"))
+        self.assertEqual(list(self.library.iterdir()), [])
+
     def test_mixed_source_classifies_and_requires_anime_confirmation(self):
         for name in ("Supernatural S01E01.mkv", "The Big Bang Theory S01E01.mkv", "Meu Malvado Favorito.mkv",
                      "Game.nsp", "Setup.exe", "sample.jpg", "Incomplete.mkv.!qB"):
