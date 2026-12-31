@@ -263,3 +263,10 @@ A seleção em **Classificação** permanece durante a atualização do painel. 
 salvar, o formulário exibe a decisão registrada imediatamente. O resultado
 estimado e o destino são recalculados na próxima varredura. **Deixar para
 revisão** retira a decisão manual.
+
+Em **Classificação**, use **Ignorar este arquivo** para registrar uma exclusão
+pelo caminho relativo à origem. **Ignorar a pasta de origem e suas subpastas**
+aplica a exclusão à pasta inteira nessa origem. Em **Inclusões e exclusões**,
+use **Remover da lista de ignorados** para desfazer e execute nova varredura.
+A exclusão não remove nada da origem nem da biblioteca. As regras manuais
+por nome de pasta continuam configuráveis em **Configuração → Varredura**.

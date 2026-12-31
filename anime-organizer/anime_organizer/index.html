@@ -219,7 +219,8 @@ function field(form, label, name, value, type='text') {
 }
 const contentLabels = {unknown:'Deixar para revisão', anime_episode:'Incluir episódio de anime',
   anime_movie:'Incluir filme de anime', anime_special:'Incluir especial de anime',
-  non_anime_movie:'Excluir filme que não é anime', non_anime_series:'Excluir série que não é anime'};
+  non_anime_movie:'Excluir filme que não é anime', non_anime_series:'Excluir série que não é anime', ignored_file:'Ignorar este arquivo',
+  ignore_parent:'Ignorar a pasta de origem e suas subpastas'};
 async function loadMetadata() {
   const {priority, providers} = await api('/api/metadata/settings');
   const container = byId('metadata-settings');
@@ -319,7 +320,11 @@ const classificationDrafts = new Map();
 function contentControls(row, parent) {
   if (!/\.(mkv|mp4|webm|avi|mov|m4v|ts)$/i.test(row.path) || ['game','software','auxiliary','archive'].includes(row.category)) return;
   const select = element('select','',element('label','Classificação',parent));
-  for (const [category,label] of Object.entries(contentLabels)) element('option',label,select).value = category;
+  for (const [category,label] of Object.entries(contentLabels)) {
+    if (category !== 'ignore_parent' || row.path.split(' :: ')[0].includes('/')) {
+      element('option',label,select).value = category;
+    }
+  }
   const key = JSON.stringify([row.source, row.path]);
   const category = Object.hasOwn(row, 'manual_category') ? row.manual_category : row.category;
   const saved = Object.hasOwn(contentLabels, category) ? category : 'unknown';
@@ -332,6 +337,7 @@ function contentControls(row, parent) {
   save.type = 'button';
   save.onclick = async () => {
     const selected = select.value;
+    if (selected === 'ignore_parent' && !confirm('Ignorar todos os arquivos desta pasta e suas subpastas nesta origem?')) return;
     save.disabled = true;
     try {
       await act('/api/content-decisions', {source:row.source, path:row.path, category:selected}, () => {
@@ -366,6 +372,7 @@ async function refresh() {
     const card = element('article', '', byId('approvals'));
     element('p', row.path, card);
     element('small', row.classification, card);
+    contentControls({...row, category:row.classification},card);
     const context = JSON.parse(row.context);
     const summary = element('details','',card);
     element('summary','Evidências e conflitos',summary);
@@ -477,8 +484,12 @@ async function refresh() {
   if (!pending.length) element('p','Nenhum arquivo aguardando aprovação.',byId('approvals'));
   for (const row of decisions) {
     const card = element('article','',byId('content-decisions'));
-    element('p',row.path,card);
-    contentControls(row,card);
+    const ignored = ['ignored_file','ignored_folder'].includes(row.category);
+    element('p',(ignored ? (row.category === 'ignored_folder' ? 'Pasta ignorada · ' : 'Arquivo ignorado · ') + row.origin + ' · ' : '') + row.path,card);
+    if (ignored) {
+      const restore = element('button','Remover da lista de ignorados',card);
+      restore.onclick = () => act('/api/content-decisions',{source:row.source,path:row.path,category:'unknown'});
+    } else contentControls(row,card);
   }
   for (const row of downloads) {
     const card = element('article','',byId('downloads'));

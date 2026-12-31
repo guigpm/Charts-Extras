@@ -505,23 +505,42 @@ class Organizer:
                                   UNION SELECT 1 FROM simulation_results WHERE source=? AND path=?""",
                                (source, path, source, path)).fetchone()
             relative = Path(path.rsplit(" :: ", 1)[-1])
-            if not known or relative.suffix.lower() not in self.videos:
+            if category == "ignore_parent":
+                folder = Path(path.split(" :: ", 1)[0]).parent
+                if folder == Path(".") or source not in {str(root) for root in self.sources}:
+                    raise ValueError("Select a video inside a source folder")
+            else:
+                folder = None
+            restoring = category == "unknown" and db.execute(
+                "SELECT 1 FROM content_decisions WHERE source=? AND path=?",
+                (source, path)).fetchone()
+            if not restoring and (not known or relative.suffix.lower() not in self.videos):
                 raise ValueError("Select a video from the analysis results")
+            if folder:
+                path, category = str(folder), "ignored_folder"
+            prefix = path + "/"
+            params = (source, path, len(prefix), prefix, bool(folder))
             if category == "unknown":
                 db.execute("DELETE FROM content_decisions WHERE source=? AND path=?", (source, path))
             else:
                 db.execute("""INSERT INTO content_decisions(source,path,category) VALUES (?,?,?)
                               ON CONFLICT(source,path) DO UPDATE SET category=excluded.category,updated=unixepoch()""",
                            (source, path, category))
-            if not self.dry:
-                db.execute("""UPDATE files SET status='blocked' WHERE source=? AND path=?
-                              AND status IN ('pending','ignored')""", (source, path))
+            scope = "source=? AND (path=? OR (substr(path,1,?)=? AND ?))"
+            if not self.dry or category in {"ignored_file", "ignored_folder"}:
+                db.execute(f"UPDATE files SET status='blocked' WHERE {scope} AND status IN ('pending','ignored')",
+                           params)
             db.execute("INSERT INTO history(event,detail) VALUES ('content_classified',?)",
                        (json.dumps({"source": source, "path": path, "category": category}),))
         return self.enqueue("scan", dry=True) if self.dry else None
 
-    def content_decision(self, source, path):
-        rows = self.rows("SELECT category FROM content_decisions WHERE source=? AND path=?", (str(source), str(path)))
+    def content_decision(self, source, path, db=None):
+        path = str(path)
+        sql = """SELECT category FROM content_decisions WHERE source=? AND
+                 (path=? OR (category='ignored_folder' AND substr(?,1,length(path)+1)=path || '/'))
+                 ORDER BY category='ignored_folder' DESC LIMIT 1"""
+        args = (str(source), path, path)
+        rows = db.execute(sql, args).fetchall() if db is not None else self.rows(sql, args)
         return rows[0]["category"] if rows else None
 
     def ignored_directories(self):
@@ -678,8 +697,11 @@ class Organizer:
         torrents = self.torrents.fetch() if self.torrents else None
         dry = dry or self.dry
         prepare = partial(self.prepare_scan_file, dry=dry, torrents=torrents, task_id=task_id)
+        ignored_paths = {(row["source"], row["path"]) for row in self.rows(
+            "SELECT source,path FROM content_decisions WHERE category='ignored_folder'")}
         files = self.enumerate_files(self.sources, "count_sources",
-                                     ignored_dirs={name.casefold() for name in self.ignored_directories()})
+                                     ignored_dirs={name.casefold() for name in self.ignored_directories()},
+                                     ignored_paths=ignored_paths)
         checkpoints = {}
         reused = 0
         total = len(files)
@@ -783,7 +805,7 @@ class Organizer:
         category, reason = triage.classify(relative, self.videos, self.subtitles, self.excluded)
         torrent, blocked = self.torrents.evidence(root, relative, torrents) if self.torrents else (None, None)
         context = {"parent": str(relative.parent), "torrent": torrent}
-        manual = self.content_decision(root, relative) if category == "unknown" else None
+        manual = self.content_decision(root, relative) if category in {"unknown", "archive"} else None
         if manual and manual not in triage.ANIME:
             return partial(self.record_blocked, root, relative, manual, "admin_excluded", context)
         if blocked and category in {"archive", "unknown"}:
@@ -797,13 +819,15 @@ class Organizer:
             reason = "archive_not_extracted_in_test"
         return partial(self.record, root, relative, category, reason, context)
 
-    def enumerate_files(self, roots, counting_phase, *, suffixes=None, onerror=None, ignored_dirs=frozenset()):
+    def enumerate_files(self, roots, counting_phase, *, suffixes=None, onerror=None, ignored_dirs=frozenset(), ignored_paths=frozenset()):
         self.progress.phase(counting_phase)
         files = []
         for root in roots:
             for folder, dirs, names in os.walk(root, followlinks=False, onerror=onerror):
                 self.progress.update(path=str(Path(folder).relative_to(root)))
-                dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.casefold() not in ignored_dirs)
+                relative_dir = Path(folder).relative_to(root)
+                dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.casefold() not in ignored_dirs
+                                 and (str(root), str(relative_dir / d)) not in ignored_paths)
                 for name in sorted(names):
                     path = Path(folder, name)
                     if name.startswith(".") or path.is_symlink() or (suffixes and path.suffix.lower() not in suffixes):
@@ -867,7 +891,9 @@ class Organizer:
                                FROM downloads d LEFT JOIN files f
                                ON d.source=f.source AND d.path=f.path ORDER BY d.source,d.path"""):
             status, reason, destination = "excluded", row["reason"], None
-            if row["category"] == "archive":
+            if row["reason"] == "admin_excluded":
+                reason = "admin_excluded"
+            elif row["category"] == "archive":
                 status = "review"
             elif row["reason"] in {"incomplete_or_unstable", "incomplete_download", "torrent_api_unavailable",
                                      "torrent_not_confirmed", "torrent_incomplete"}:
@@ -1420,9 +1446,8 @@ class Organizer:
             if not row:
                 raise ValueError("File is not pending")
             classified_path = Path(json.loads(row["packed"])["member"] if row["packed"] else row["path"])
-            manual = db.execute("SELECT category FROM content_decisions WHERE source=? AND path=?",
-                                (row["source"], row["path"])).fetchone()
-            if manual and manual["category"] not in triage.ANIME:
+            manual = self.content_decision(row["source"], row["path"], db)
+            if manual and manual not in triage.ANIME:
                 raise ValueError("This video was excluded in the content list")
             category, reason = triage.classify(classified_path, self.videos, self.subtitles, self.excluded)
             if reason != "anime_identity_unconfirmed":
@@ -1432,7 +1457,7 @@ class Organizer:
             if (row["classification"] not in triage.ANIME or not active) and not decision.get("confirm_anime") and not manual:
                 raise ValueError("Confirm that the content is anime before copying")
             if manual:
-                expected = {"anime_episode": "episode", "anime_movie": "movie"}.get(manual["category"])
+                expected = {"anime_episode": "episode", "anime_movie": "movie"}.get(manual)
                 actual = decision.get("kind", "episode")
                 if (expected and actual != expected) or (not expected and actual in {"episode", "movie"}):
                     raise ValueError("Use the content type selected in the content list")

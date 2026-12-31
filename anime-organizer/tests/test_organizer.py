@@ -821,6 +821,42 @@ class OrganizerTest(unittest.TestCase):
                                             original_title="Feature", confirm_anime=False))
         self.assertTrue((self.library / "Anime/S0/Anime - S00E2015 - Feature.mkv").is_file())
 
+    def test_ignore_file_and_parent_folder_from_review(self):
+        folder = self.source / "Extras"
+        other = self.source / "Extras 2"
+        for directory in (folder, other):
+            directory.mkdir()
+            (directory / "Anime S01E02.mkv").write_bytes(b"synthetic")
+        app = self.organizer(dry=False)
+        app.scan()
+        path = "Extras/Anime S01E02.mkv"
+        source = str(self.source)
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(app, credentials, False)) as client:
+            def classify(path, category):
+                response = client.post("/api/content-decisions", auth=credentials,
+                                       json={"source": source, "path": path, "category": category})
+                self.assertEqual(response.status_code, 202, response.text)
+
+            classify(path, "ignored_file")
+            app.scan()
+            self.assertEqual(app.content_decision(source, path), "ignored_file")
+            self.assertNotIn(path, {row["path"] for row in client.get("/api/approvals", auth=credentials).json()})
+            classify(path, "unknown")
+            app.scan()
+            classify(path, "ignore_parent")
+            app.enqueue("scan", dry=True)
+            app.step()
+            preview = {row["path"] for row in app.simulation_report()["items"]}
+            self.assertNotIn(path, preview)
+            self.assertIn("Extras 2/Anime S01E02.mkv", preview)
+            decisions = client.get("/api/content-decisions", auth=credentials).json()
+            self.assertEqual([(row["path"], row["category"]) for row in decisions], [("Extras", "ignored_folder")])
+            classify("Extras", "unknown")
+            app.scan()
+            self.assertIn(path, {row["path"] for row in client.get("/api/approvals", auth=credentials).json()})
+            self.assertEqual(list(self.library.iterdir()), [])
+
     def test_mixed_source_classifies_and_requires_anime_confirmation(self):
         for name in ("Supernatural S01E01.mkv", "The Big Bang Theory S01E01.mkv", "Meu Malvado Favorito.mkv",
                      "Game.nsp", "Setup.exe", "sample.jpg", "Incomplete.mkv.!qB"):

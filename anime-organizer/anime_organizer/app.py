@@ -60,7 +60,7 @@ class ContentDecision(BaseModel):
     source: str = Field(max_length=512)
     path: str = Field(max_length=4096)
     category: Literal["unknown", "anime_episode", "anime_movie", "anime_special",
-                      "non_anime_movie", "non_anime_series"]
+                      "non_anime_movie", "non_anime_series", "ignored_file", "ignore_parent"]
 
 
 class TestModeSettings(BaseModel):
@@ -342,7 +342,10 @@ def create_app(organizer=None, credentials=None, start_worker=True):
 
     @app.get("/api/approvals")
     def approvals(state: Organizer = Depends(auth)):
-        rows = state.rows("SELECT id,source,path,suggestion,evidence,bytes,classification,context FROM files WHERE status='pending' ORDER BY id LIMIT 100")
+        rows = state.rows("""SELECT f.id,f.source,f.path,f.suggestion,f.evidence,f.bytes,f.classification,f.context,
+                                    c.category AS manual_category
+                             FROM files f LEFT JOIN content_decisions c ON c.source=f.source AND c.path=f.path
+                             WHERE f.status='pending' ORDER BY f.id LIMIT 100""")
         patterns = state.library_patterns()
         for row in rows:
             context = json.loads(row["context"])
@@ -389,7 +392,11 @@ def create_app(organizer=None, credentials=None, start_worker=True):
 
     @app.get("/api/content-decisions")
     def content_decisions(state: Organizer = Depends(auth)):
-        return state.rows("SELECT source,path,category FROM content_decisions ORDER BY updated DESC LIMIT 100")
+        rows = state.rows("SELECT source,path,category FROM content_decisions ORDER BY updated DESC")
+        labels = {str(root): f"Origem {number}" for number, root in enumerate(state.sources, 1)}
+        for row in rows:
+            row["origin"] = labels.get(row["source"], "Origem anterior")
+        return rows
 
     @app.post("/api/content-decisions", status_code=202)
     def classify_content(decision: ContentDecision, state: Organizer = Depends(auth)):
