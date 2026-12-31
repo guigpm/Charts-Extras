@@ -303,3 +303,7 @@ temporada e título no inventário com pelo menos dois números distintos,
 pasta única e convenção de nome consistente. Regras geradas são revistas
 em cada varredura. Se a evidência ficar ambígua, os arquivos ficam
 pendentes. Amostras e numeração absoluta continuam como sugestões.
+
+Em telas estreitas, caminhos e nomes longos quebram linha. Em **Logs**,
+os campos de cada evento ficam empilhados para permitir leitura vertical.
+No computador, os eventos continuam em uma tabela.

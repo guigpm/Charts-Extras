@@ -50,3 +50,36 @@ small,p,#job-path { overflow-wrap: anywhere; }
   .sidebar .nav-link { padding: .45rem .65rem; }
   main { padding-top: 1.2rem; }
 }
+
+@media (max-width: 780px) {
+  .sidebar, main { min-width: 0; overflow-wrap: anywhere; }
+  .panel .row > *, article label { min-width: 0; max-width: 100%; }
+  .panel :is(button, input, select, textarea) { max-width: 100%; }
+  .panel .btn { white-space: normal; }
+  .library-log-table { display: block; margin-bottom: 0; }
+  .library-log-table thead {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .library-log-table tbody { display: block; }
+  .library-log-table tbody tr {
+    display: block;
+    margin-bottom: .75rem;
+    border: 1px solid var(--bs-border-color);
+    border-radius: .65rem;
+    overflow: hidden;
+  }
+  .library-log-table td {
+    display: grid;
+    grid-template-columns: minmax(0, 5.75rem) minmax(0, 1fr);
+    gap: .5rem;
+    padding: .4rem .6rem;
+    overflow-wrap: anywhere;
+  }
+  .library-log-table td::before { content: attr(data-label); font-weight: 650; }
+  .library-log-table td:last-child { border-bottom: 0; }
+}

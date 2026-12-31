@@ -162,10 +162,10 @@
             <div class="col-auto"><button class="btn btn-outline-secondary">Buscar</button></div>
           </form>
           <div class="table-responsive">
-            <table class="table table-sm table-hover align-middle" aria-label="Eventos da biblioteca">
-              <thead><tr><th>Data e hora</th><th>Evento</th><th>Status</th><th>Varredura</th><th>Anime</th><th>Origem</th>
+            <table class="table table-sm table-hover align-middle library-log-table" role="table" aria-label="Eventos da biblioteca">
+              <thead role="rowgroup"><tr role="row"><th scope="col">Data e hora</th><th>Evento</th><th>Status</th><th>Varredura</th><th>Anime</th><th>Origem</th>
                 <th>Destino</th><th>Regra aplicada</th><th>Extensão</th></tr></thead>
-              <tbody id="log-rows"></tbody>
+              <tbody id="log-rows" role="rowgroup"></tbody>
             </table>
           </div>
           <p id="log-feedback" class="text-body-secondary" role="status"></p>
@@ -844,8 +844,10 @@ async function loadLibraryLogs(append = false) {
   try {
     const rows = await api('/api/logs?' + logFilters);
     if (sequence !== logRequest) return;
+    const headers = [...document.querySelectorAll('.library-log-table th')];
     for (const record of rows.slice(0, 50)) {
       const row = element('tr', '', byId('log-rows'));
+      row.setAttribute('role', 'row');
       const [label, color] = logLabels[record.event];
       row.className = color;
       const season = record.season == null ? '' : ' · T' + record.season + ' E' + record.episode;
@@ -854,7 +856,12 @@ async function loadLibraryLogs(append = false) {
       const values = [localDate(record.created), label, logStatusLabels[record.status], scan, (record.title || '—') + season,
         record.path ? record.origin + ' · ' + record.path : '—', record.destination || resultReason[record.message] || record.message || '—',
         record.rule || '—', record.extension || '—'];
-      for (const value of values) element('td', value, row).className = 'text-break';
+      values.forEach((value, index) => {
+        const cell = element('td', value, row);
+        cell.className = 'text-break';
+        cell.setAttribute('role', 'cell');
+        cell.dataset.label = headers[index].textContent;
+      });
     }
     logOffset += Math.min(rows.length, 50);
     feedback.textContent = logOffset ? '' : 'Nenhum evento encontrado.';
