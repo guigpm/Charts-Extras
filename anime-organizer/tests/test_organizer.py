@@ -488,7 +488,7 @@ class OrganizerTest(unittest.TestCase):
             app.step()
         report = app.simulation_report()["items"][0]
         self.assertEqual((report["status"], report["reason"], report["destination"]),
-                         ("review", "candidate_in_library", identical.name))
+                         ("unchanged", "candidate_in_library", identical.name))
         credentials = ("admin", "test-only-credential")
         with TestClient(create_app(app, credentials, False)) as client:
             rows = client.get("/api/analysis", auth=credentials).json()
@@ -507,6 +507,36 @@ class OrganizerTest(unittest.TestCase):
             app.enqueue("scan")
             app.step()
         self.assertEqual(app.simulation_report()["items"][0]["reason"], "already_in_library")
+
+    def test_sample_match_learns_named_season_and_preserves_incoming_crc(self):
+        app = self.organizer()
+        existing_name = "[BF] Pokemon Best Wishes 036 [HDTV][CD775858].mp4"
+        incoming_name = "[BF] Pokemon Best Wishes 037 [HDTV][1234ABCD].mp4"
+        folder = self.library / "Pokemon - The Series/S14 - Best Wishes"
+        folder.mkdir(parents=True)
+        (self.source / existing_name).write_bytes(b"existing episode")
+        (folder / existing_name).write_bytes(b"existing episode")
+        (self.source / incoming_name).write_bytes(b"new episode")
+        app.enqueue("scan")
+        app.step()
+        report = {row["path"]: row for row in app.simulation_report()["items"]}
+        self.assertEqual(report[existing_name]["status"], "unchanged")
+        self.assertEqual(report[incoming_name]["destination"],
+                         f"Pokemon - The Series/S14 - Best Wishes/{incoming_name}")
+        self.assertFalse((folder / incoming_name).exists())
+
+        app = self.organizer(dry=False)
+        app.enqueue("scan")
+        app.step()
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(app, credentials, False)) as client:
+            rows = client.get("/api/approvals", auth=credentials).json()
+            self.assertNotIn(existing_name, {row["path"] for row in rows})
+            row = next(row for row in rows if row["path"] == incoming_name)
+            suggestion = json.loads(row["suggestion"])
+            self.assertEqual((suggestion["title"], suggestion["season"], suggestion["episode"]),
+                             ("Pokemon - The Series", 14, 37))
+            self.assertGreater(suggestion["library_match"], 0)
 
     def test_manual_library_copy_is_verified_in_test_without_a_probe(self):
         app = self.organizer()

@@ -40,6 +40,11 @@ def serialized_write(method):
 
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS library_patterns (
+  title_key TEXT NOT NULL, release_group TEXT NOT NULL, source_season INTEGER NOT NULL,
+  folder TEXT NOT NULL, example TEXT NOT NULL, fingerprint TEXT NOT NULL, verified INTEGER NOT NULL,
+  PRIMARY KEY(title_key,release_group,source_season,folder)
+);
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS metadata_lookup_cache (
   provider TEXT NOT NULL, title_key TEXT NOT NULL, media_group TEXT NOT NULL,
@@ -231,6 +236,8 @@ class Organizer:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
             db.execute("CREATE INDEX IF NOT EXISTS inventory_sha256 ON inventory(sha256)")
             db.execute("CREATE INDEX IF NOT EXISTS history_task_event ON history(task,event,id)")
+            db.execute("""UPDATE simulation_results SET status='unchanged'
+                          WHERE reason='candidate_in_library' AND status='review'""")
             db.execute("CREATE INDEX IF NOT EXISTS history_recent_additions ON history(id) WHERE event='organized'")
             db.execute("DELETE FROM metadata_lookup_cache WHERE expires_at<=unixepoch()")
             db.execute("UPDATE rules SET created=updated WHERE created IS NULL")
@@ -854,6 +861,7 @@ class Organizer:
 
     def predictions(self, task, db):
         claimed = set()
+        patterns = self.library_patterns()
         for row in db.execute("""SELECT d.source,d.path,d.category,d.reason,
                                f.status,f.suggestion,f.evidence,f.context,f.bytes,d.evidence AS download_evidence
                                FROM downloads d LEFT JOIN files f
@@ -865,12 +873,14 @@ class Organizer:
                                      "torrent_not_confirmed", "torrent_incomplete"}:
                 status = "blocked"
             elif reason in {"already_in_library", "candidate_in_library"}:
-                status = "unchanged" if reason == "already_in_library" else "review"
+                status = "unchanged"
                 destination = json.loads(row["download_evidence"])["library_match"]
             elif row["status"] in {"organized", "duplicate"}:
                 status, reason = "unchanged", row["status"]
             elif row["status"] == "pending":
                 decision = json.loads(row["suggestion"])
+                context = json.loads(row["context"] or "{}")
+                decision = self.apply_library_pattern(Path(row["path"]), decision, context, patterns)
                 evidence = json.loads(row["evidence"])
                 status, reason = "review", "approval_required"
                 if any(item["type"] == "unreadable" for item in evidence):
@@ -1134,7 +1144,8 @@ class Organizer:
                     context["library_match"], confirmed = match
                     reason = "already_in_library" if confirmed else "candidate_in_library"
                     if dry:
-                        return partial(self.record, source, display, manual or "unknown", reason, context)
+                        return partial(self.record_observed_match, source, display, manual or "unknown", reason, context,
+                                       confirmed)
                     return partial(self.record_verified_duplicate, source, display, manual or "unknown", context, task_id)
         except (ValueError, OSError):
             return
@@ -1230,9 +1241,77 @@ class Organizer:
                     marker = media.fingerprint(extracted)
                 yield work, member, marker, True
 
+    def record_observed_match(self, source, path, category, reason, context, confirmed):
+        self.record(source, path, category, reason, context)
+        self.learn_library_pattern(Path(path), Path(context["library_match"]), confirmed)
+
+    @serialized_write
+    def learn_library_pattern(self, source, example, confirmed):
+        if len(example.parts) < 3:
+            return
+        _, release_group, original = triage.media_name(source)
+        _, _, existing = triage.media_name(example)
+        season = triage.SEASON.fullmatch(example.parts[1])
+        title = triage.normalized(original.get("title", ""))
+        if (not title or not season or not int(season[1]) or not original.get("episode")
+                or original["episode"] != existing.get("episode")
+                or original.get("kind") or existing.get("kind")):
+            return
+        try:
+            triage.existing_name(example, int(season[1]), original["episode"], source)
+            with media.regular(self.library, example) as handle:
+                fingerprint = json.dumps(media.fingerprint(handle))
+        except (OSError, ValueError):
+            return
+        self.write_statement("""INSERT INTO library_patterns
+                             (title_key,release_group,source_season,folder,example,fingerprint,verified)
+                             SELECT ?,?,?,?,?,?,? WHERE EXISTS
+                                 (SELECT 1 FROM inventory WHERE path=? AND fingerprint=?)
+                             ON CONFLICT(title_key,release_group,source_season,folder)
+                             DO UPDATE SET example=excluded.example,fingerprint=excluded.fingerprint,
+                             verified=excluded.verified WHERE excluded.verified>library_patterns.verified
+                                 OR NOT EXISTS (SELECT 1 FROM inventory WHERE path=library_patterns.example
+                                                AND fingerprint=library_patterns.fingerprint)""",
+                             (title, release_group, original.get("season", -1), str(example.parent),
+                              str(example), fingerprint, int(confirmed), str(example), fingerprint),
+                             database=self.analysis_database)
+
+    def library_patterns(self):
+        with self.db(self.analysis_database) as db:
+            rows = db.execute("""SELECT p.title_key,p.release_group,p.source_season,p.folder,p.example,p.verified,i.id
+                              FROM library_patterns p JOIN inventory i
+                              ON p.example=i.path AND p.fingerprint=i.fingerprint""").fetchall()
+        patterns = {}
+        for row in rows:
+            key = (row["title_key"], row["release_group"], row["source_season"])
+            patterns.setdefault(key, []).append(row)
+        return patterns
+
+    def apply_library_pattern(self, path, decision, context, patterns):
+        if not self.preserve_existing or context.get("rule") or decision.get("kind", "episode") != "episode":
+            return decision
+        if not decision.get("episode") or not decision.get("title") or decision.get("library_match"):
+            return decision
+        _, group, original = triage.media_name(path)
+        key = (triage.normalized(original.get("title", "")), group, original.get("season", -1))
+        matches = patterns.get(key, [])
+        verified = [row for row in matches if row["verified"]]
+        matches = verified or matches
+        if len(matches) != 1:
+            return decision
+        row = matches[0]
+        example = Path(row["example"])
+        season = int(triage.SEASON.fullmatch(example.parts[1])[1])
+        context["candidates"] = [{"id": row["id"], "title": example.parts[0], "folder": example.parts[1],
+                                  "season": season, "example": str(example), "similarity": 1,
+                                  "reason": ["Padrão observado por SHA-256" if row["verified"] else "Padrão observado por amostra"]},
+                                 *[item for item in context.get("candidates", []) if item["id"] != row["id"]]]
+        return {**decision, "title": example.parts[0], "season": season, "library_match": row["id"]}
+
     @serialized_write
     def record_verified_duplicate(self, source, path, category, context, task_id):
         self.record_blocked(source, path, category, "already_in_library", context)
+        self.learn_library_pattern(Path(path), Path(context["library_match"]), True)
         destination = context["library_match"]
         self.audit(None, "duplicate", {"source": source, "path": path, "destination": destination,
                                        "title": Path(destination).parts[0]}, task_id=task_id, operation="scan")
@@ -1296,7 +1375,7 @@ class Organizer:
         stem = f"{title} - S{season:02d}E{episode:02d}"
         if example:
             folder = example.parts[1]
-            stem = triage.existing_name(example, season, episode)
+            stem = triage.existing_name(example, season, episode, source_path)
         if special and decision.get("original_title") and not example:
             label = media.safe_component(decision["original_title"].strip())
             stem += f" - {label}"

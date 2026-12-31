@@ -342,7 +342,13 @@ def create_app(organizer=None, credentials=None, start_worker=True):
 
     @app.get("/api/approvals")
     def approvals(state: Organizer = Depends(auth)):
-        return state.rows("SELECT id,source,path,suggestion,evidence,bytes,classification,context FROM files WHERE status='pending' ORDER BY id LIMIT 100")
+        rows = state.rows("SELECT id,source,path,suggestion,evidence,bytes,classification,context FROM files WHERE status='pending' ORDER BY id LIMIT 100")
+        patterns = state.library_patterns()
+        for row in rows:
+            context = json.loads(row["context"])
+            decision = state.apply_library_pattern(Path(row["path"]), json.loads(row["suggestion"]), context, patterns)
+            row.update(suggestion=json.dumps(decision), context=json.dumps(context))
+        return rows
 
     @app.get("/api/downloads")
     def downloads(offset: int = 0, category: str = "", state: Organizer = Depends(auth)):
@@ -436,7 +442,7 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             UNION ALL
             SELECT s.rowid,s.task,'test',t.finished,
                    CASE WHEN s.status='planned_copy' THEN 'planned'
-                        WHEN s.reason='already_in_library' THEN 'duplicate'
+                        WHEN s.reason IN ('already_in_library','candidate_in_library') THEN 'duplicate'
                         WHEN s.reason IN ('incomplete_or_unstable','incomplete_download','torrent_api_unavailable',
                                           'torrent_not_confirmed','torrent_incomplete') THEN 'awaiting_analysis'
                         WHEN s.status='review' THEN 'awaiting_review'

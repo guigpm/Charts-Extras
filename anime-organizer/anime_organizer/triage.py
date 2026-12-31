@@ -14,7 +14,9 @@ CATEGORIES = ANIME | {"anime_subtitle", "non_anime_movie", "non_anime_series",
 GROUP = re.compile(r"^\[([^\]]+)\]\s*")
 QUALITY = re.compile(r"\[(?:\s*(?:\d{3,4}p|4k|x26[45]|h26[45]|hevc|av1|web[- ]?dl|bluray|aac|10bit|8bit)[\s._-]*)+\]", re.I)
 ABSOLUTE = re.compile(r"^(.+?)\s+-\s+(\d{1,3})$", re.I)
-SEASON = re.compile(r"^(?:season\s*|s)(\d{1,2})$", re.I)
+SEASON = re.compile(r"^(?:season\s*|s)(\d{1,2})(?:\s+-\s+.+)?$", re.I)
+TAGGED_EPISODE = re.compile(r"^(.+?)\s+(?:-\s+)?(\d{1,3})(?=\s*\[[^\]]+\])")
+CHECKSUM_TAG = re.compile(r"\s*\[(?:[0-9a-f]{8}|[0-9a-f]{32}|[0-9a-f]{64})\]", re.I)
 
 
 def normalized(text):
@@ -68,9 +70,9 @@ def media_name(path):
     group = GROUP.match(stem)
     body = stem[group.end():].strip() if group else stem
     parsed = media.identify(body)
-    candidate = ABSOLUTE.fullmatch(body)
+    candidate = ABSOLUTE.fullmatch(body) or TAGGED_EPISODE.match(body)
     if not parsed and candidate:
-        parsed = {"title": candidate[1], "episode": int(candidate[2]), "numbering": "absolute"}
+        parsed = {"title": candidate[1].removesuffix(" -"), "episode": int(candidate[2]), "numbering": "absolute"}
     return body, normalized(group[1]) if group else "", parsed
 
 
@@ -128,7 +130,7 @@ def proposal(path, rows, weight):
     return sorted(by_destination.values(), key=lambda item: (-item["similarity"], item["example"]))[:5]
 
 
-def existing_name(example, season, episode):
+def existing_name(example, season, episode, source=None):
     """Rewrite the episode digits only, using a reviewed library convention."""
     match = SEASON.fullmatch(example.parts[1])
     existing_season = int(match[1]) if match else None
@@ -142,7 +144,23 @@ def existing_name(example, season, episode):
     else:
         numbered = re.search(r"\s+-\s+(\d{1,3})(?=\s*\[|$)", example.stem)
         index = 1
+        if not numbered:
+            group = GROUP.match(example.stem)
+            offset = group.end() if group else 0
+            tagged = TAGGED_EPISODE.match(example.stem[offset:])
+            if tagged:
+                left, right = tagged.span(2)
+                if source:
+                    source_group = GROUP.match(source.stem)
+                    source_offset = source_group.end() if source_group else 0
+                    incoming = TAGGED_EPISODE.match(source.stem[source_offset:])
+                    if (incoming and int(incoming[2]) == episode
+                            and source.stem[:source_offset + incoming.start(2)].casefold()
+                            == example.stem[:offset + left].casefold()):
+                        return source.stem
+                return CHECKSUM_TAG.sub("", example.stem[:offset + left] + str(episode).zfill(right - left)
+                                        + example.stem[offset + right:])
     if not numbered:
         raise ValueError("The selected example has no reusable episode pattern")
     left, right = numbered.span(index)
-    return example.stem[:left] + str(episode).zfill(right - left) + example.stem[right:]
+    return CHECKSUM_TAG.sub("", example.stem[:left] + str(episode).zfill(right - left) + example.stem[right:])

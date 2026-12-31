@@ -383,6 +383,7 @@ async function refresh() {
         if (match.season !== null) form.elements.season.value = match.season;
       }
     };
+    if (values.library_match) matches.value = String(values.library_match);
     field(form,'Temporada','season',values.season,'number').required = true;
     field(form,'Episódio','episode',values.episode,'number');
     const details = element('details','',form);
@@ -495,7 +496,7 @@ let simulationTask = null;
 let simulationTimer;
 const resultStatus = {planned_copy:'Cópia prevista', review:'Revisar', blocked:'Bloqueado',
                       excluded:'Sem cópia', unchanged:'Sem alteração'};
-const resultReason = {candidate_in_library:'Possível cópia · amostras iguais', already_in_library:'Já está na biblioteca · SHA-256 igual',approval_required:'Requer aprovação', confirmed_active_rule:'Regra ativa e legenda confirmada',
+const resultReason = {candidate_in_library:'Já na biblioteca · amostras iguais', already_in_library:'Já está na biblioteca · SHA-256 igual',approval_required:'Requer aprovação', confirmed_active_rule:'Regra ativa e legenda confirmada',
                       destination_exists:'Destino já existe', planned_destination_collision:'Outro arquivo prevê o mesmo destino', destination_unconfirmed:'Destino ainda não confirmado',
                       archive_not_extracted_in_test:'Compactado registrado sem extração',
                       unreadable_media:'Vídeo ilegível ou incompleto', incomplete_or_unstable:'Arquivo instável ou incompleto',
@@ -519,10 +520,10 @@ async function loadSimulation(append=false) {
   for (const row of report.items) {
     const card = element('article','',list);
     element('strong',(resultStatus[row.status] || row.status) + ' · ' + row.path,card);
-    if (row.destination) element('p',(row.reason === 'already_in_library' ? 'Já na biblioteca: ' : row.reason === 'candidate_in_library' ? 'Candidato na biblioteca: ' : 'Destino previsto: ') + row.destination,card);
+    if (row.destination) element('p',(row.reason === 'already_in_library' ? 'Já na biblioteca: ' : row.reason === 'candidate_in_library' ? 'Já na biblioteca por amostra: ' : 'Destino previsto: ') + row.destination,card);
     element('small',resultReason[row.reason] || row.reason,card);
     showFolderMatches(row.folder_matches, card);
-    contentControls(row,card);
+    if (row.status !== 'unchanged') contentControls(row,card);
   }
   simulationOffset += report.items.length;
   const total = report.summary.reduce((sum,row) => sum + row.count,0);
@@ -632,7 +633,7 @@ function analysisLine(row, parent) {
   element('p', [row.tested ? 'Analisado em TESTE' : 'Analisado em operação', localDate(row.analyzed),
     row.library_match ? 'Já na biblioteca (SHA-256 igual): ' + row.library_match :
       row.destination ? 'Cópia registrada pelo organizador: ' + row.destination :
-      row.library_candidate ? 'Candidato por amostra: ' + row.library_candidate : 'Sem cópia idêntica confirmada na biblioteca',
+      row.library_candidate ? 'Já na biblioteca por amostra: ' + row.library_candidate : 'Sem cópia idêntica confirmada na biblioteca',
     row.matches > 1 ? row.matches + ' registros com este hash' : ''].filter(Boolean).join(' · '), parent);
   const digest = row.sha256 || row.sample_sha256;
   if (!digest) return;

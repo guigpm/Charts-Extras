@@ -251,3 +251,10 @@ episódios existentes.
 O **Início** mostra as dez últimas cópias realmente adicionadas à
 biblioteca. Progresso, fila, prévia de TESTE, histórico e busca dos
 arquivos analisados ficam na aba **Análise**.
+
+O TESTE rápido trata tamanho e amostras iguais como **Já na biblioteca
+por amostra**, sem enviar o item para revisão. A confirmação do conteúdo
+inteiro continua disponível e é usada na operação real. Um par com
+numeração compatível pode guardar a pasta, a temporada e um exemplo
+de nome no SQLite. Essas observações preenchem sugestões de episódios
+novos, preservando regras explícitas e sem autorizar cópias por si só.
