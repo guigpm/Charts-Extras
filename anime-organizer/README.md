@@ -276,3 +276,7 @@ filmes e itens indefinidos, inclusive nos resultados de TESTE. A decisão
 manual tem prioridade. Na ausência dela, a indicação usa os dados da
 varredura e sinais do nome do arquivo, como numeração de episódio, marcador
 de filme e ano. A seção sugerida não aprova a cópia.
+
+Em **Triagem**, a aba **Animes** abre primeiro. As abas **Filmes**,
+**Outros** e **Inclusões e exclusões** têm listas próprias. A aba
+selecionada permanece aberta quando o painel atualiza os dados.

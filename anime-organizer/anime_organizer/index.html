@@ -80,13 +80,38 @@
         </section>
       </div>
       <div class="tab-pane" id="review" role="tabpanel">
-        <section class="panel" data-test-hidden><h2>Central de Resolução</h2><div id="approvals"></div></section>
-        <section class="panel"><h2>Inclusões e exclusões</h2><div id="content-decisions"></div></section>
-        <section class="panel" data-test-hidden><h2>Downloads</h2><div id="downloads"></div></section>
-        <section class="panel" id="test-triage" hidden><h2>Triagem do TESTE</h2>
-          <div id="test-triage-items"></div>
-          <button type="button" class="btn btn-outline-secondary" id="test-triage-more" hidden>Ver mais resultados</button>
-        </section>
+        <div class="nav nav-pills gap-2 mb-3" role="tablist" aria-label="Categorias da triagem">
+          <button class="nav-link active" id="review-anime-tab" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#review-anime" aria-controls="review-anime" aria-selected="true">Animes</button>
+          <button class="nav-link" id="review-movie-tab" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#review-movie" aria-controls="review-movie" aria-selected="false">Filmes</button>
+          <button class="nav-link" id="review-other-tab" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#review-other" aria-controls="review-other" aria-selected="false">Outros</button>
+          <button class="nav-link" id="review-decisions-tab" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#review-decisions" aria-controls="review-decisions" aria-selected="false">Inclusões e exclusões</button>
+        </div>
+        <div class="tab-content">
+          <div class="tab-pane show active" id="review-anime" role="tabpanel" aria-labelledby="review-anime-tab" tabindex="0">
+            <section class="panel" data-test-hidden><h2>Central de Resolução</h2><div id="approvals-anime"></div></section>
+            <section class="panel" data-test-hidden><h2>Downloads</h2><div id="downloads-anime"></div></section>
+            <section class="panel" data-test-review hidden><h2>Triagem do TESTE</h2><div id="test-triage-items-anime"></div>
+              <button type="button" class="btn btn-outline-secondary" data-test-triage-more hidden>Ver mais resultados</button>
+            </section>
+          </div>
+          <div class="tab-pane" id="review-movie" role="tabpanel" aria-labelledby="review-movie-tab" tabindex="0">
+            <section class="panel" data-test-hidden><h2>Central de Resolução</h2><div id="approvals-movie"></div></section>
+            <section class="panel" data-test-hidden><h2>Downloads</h2><div id="downloads-movie"></div></section>
+            <section class="panel" data-test-review hidden><h2>Triagem do TESTE</h2><div id="test-triage-items-movie"></div>
+              <button type="button" class="btn btn-outline-secondary" data-test-triage-more hidden>Ver mais resultados</button>
+            </section>
+          </div>
+          <div class="tab-pane" id="review-other" role="tabpanel" aria-labelledby="review-other-tab" tabindex="0">
+            <section class="panel" data-test-hidden><h2>Central de Resolução</h2><div id="approvals-other"></div></section>
+            <section class="panel" data-test-hidden><h2>Downloads</h2><div id="downloads-other"></div></section>
+            <section class="panel" data-test-review hidden><h2>Triagem do TESTE</h2><div id="test-triage-items-other"></div>
+              <button type="button" class="btn btn-outline-secondary" data-test-triage-more hidden>Ver mais resultados</button>
+            </section>
+          </div>
+          <div class="tab-pane" id="review-decisions" role="tabpanel" aria-labelledby="review-decisions-tab" tabindex="0">
+            <section class="panel"><h2>Inclusões e exclusões</h2><div id="content-decisions"></div></section>
+          </div>
+        </div>
       </div>
       <div class="tab-pane" id="collection" role="tabpanel">
         <section class="panel"><div class="d-flex justify-content-between gap-2 flex-wrap"><h2>Inventário</h2>
@@ -353,24 +378,23 @@ function contentControls(row, parent) {
   };
   metadataLookup(row,parent);
 }
-function reviewGroups(container) {
-  const groups = {};
-  container.replaceChildren();
-  for (const [key, label] of [['anime','Possíveis animes (episódios e especiais)'],
-                               ['movie','Possíveis filmes'], ['other','Outros e indefinidos']]) {
-    const group = element('section','',container);
-    group.hidden = true;
-    group.className = 'mt-3';
-    element('h3',label,group).className = 'h5';
-    groups[key] = group;
-  }
-  return groups;
+function reviewGroups(prefix) {
+  return Object.fromEntries(['anime', 'movie', 'other'].map(key => {
+    const list = byId(prefix + '-' + key);
+    list.replaceChildren();
+    return [key, list];
+  }));
 }
 
 function reviewCard(groups, row) {
-  const section = groups[row.review_group] || groups.other;
-  section.hidden = false;
-  return element('article','',section);
+  return element('article', '', groups[row.review_group] || groups.other);
+}
+
+function showEmptyReviewGroups(groups, message) {
+  for (const group of Object.values(groups)) {
+    group.querySelector('[data-review-empty]')?.remove();
+    if (!group.childElementCount) element('p', message, group).dataset.reviewEmpty = '';
+  }
 }
 
 async function refresh() {
@@ -379,7 +403,7 @@ async function refresh() {
   toggle.dataset.enabled = String(status.dry_run);
   toggle.textContent = status.dry_run ? 'Desativar TESTE' : 'Ativar TESTE';
   toggle.disabled = false;
-  byId('test-triage').hidden = !status.dry_run;
+  document.querySelectorAll('[data-test-review]').forEach(node => node.hidden = !status.dry_run);
   const counts = status.files.map(row => row.status + ' ' + row.count).join(' · ');
   document.querySelectorAll('[data-operational],[data-test-hidden]').forEach(node => node.hidden = status.dry_run);
   byId('status').textContent = (status.dry_run ? 'TESTE ativo · sem cópias'  : 'Gravação habilitada') + (counts ? ' · ' + counts : '');
@@ -392,8 +416,8 @@ async function refresh() {
   const results = await Promise.allSettled(sections.map(([,path]) => api(path)));
   const [pending, library, tasks, downloads, inventory, rules, decisions] =
     results.map(result => result.status === 'fulfilled' ? result.value : []);
-  for (const id of ['approvals','library','tasks','downloads','inventory','rules','content-decisions']) byId(id).replaceChildren();
-  const approvalGroups = reviewGroups(byId('approvals'));
+  for (const id of ['library','tasks','inventory','rules','content-decisions']) byId(id).replaceChildren();
+  const approvalGroups = reviewGroups('approvals');
   for (const row of (status.dry_run ? [] : pending)) {
     const card = reviewCard(approvalGroups, row);
     element('p', row.path, card);
@@ -507,7 +531,6 @@ async function refresh() {
       act('/api/approvals/'+row.id+'/approve', payload());
     };
   }
-  if (!pending.length) element('p','Nenhum arquivo aguardando aprovação.',byId('approvals'));
   for (const row of decisions) {
     const card = element('article','',byId('content-decisions'));
     const ignored = ['ignored_file','ignored_folder'].includes(row.category);
@@ -517,7 +540,7 @@ async function refresh() {
       restore.onclick = () => act('/api/content-decisions',{source:row.source,path:row.path,category:'unknown'});
     } else contentControls(row,card);
   }
-  const downloadGroups = reviewGroups(byId('downloads'));
+  const downloadGroups = reviewGroups('downloads');
   for (const row of downloads) {
     const card = reviewCard(downloadGroups, row);
     element('p',row.category+' · '+row.path+' · '+row.reason,card);
@@ -526,6 +549,8 @@ async function refresh() {
       element('p',row.path+' · '+row.reason,reviewCard(approvalGroups, row));
     }
   }
+  showEmptyReviewGroups(approvalGroups, 'Nenhum arquivo aguardando aprovação.');
+  showEmptyReviewGroups(downloadGroups, 'Nenhum download nesta categoria.');
   for (const row of inventory) element('p',row.path,byId('inventory'));
   for (const rule of rules) {
     const card = element('article','',byId('rules'));
@@ -569,7 +594,7 @@ async function loadSimulation(append=false) {
   const list = byId('simulation-items');
   if (!append || !testReviewGroups) {
     list.replaceChildren();
-    testReviewGroups = reviewGroups(byId('test-triage-items'));
+    testReviewGroups = reviewGroups('test-triage-items');
     simulationOffset = 0;
   }
   const task = report.task;
@@ -595,13 +620,14 @@ async function loadSimulation(append=false) {
   simulationOffset += report.items.length;
   const total = report.summary.reduce((sum,row) => sum + row.count,0);
   byId('simulation-more').hidden = simulationOffset >= total;
-  byId('test-triage-more').hidden = simulationOffset >= total;
+  showEmptyReviewGroups(testReviewGroups, 'Nenhum resultado carregado para esta categoria.');
+  document.querySelectorAll('[data-test-triage-more]').forEach(button => button.hidden = simulationOffset >= total);
   if (task && ['queued','running'].includes(task.status)) {
     simulationTimer = setTimeout(() => loadSimulation().catch(() => {}), 2000);
   }
 }
 byId('simulation-more').onclick = () => loadSimulation(true).catch(error => byId('notice').textContent = error.message);
-byId('test-triage-more').onclick = byId('simulation-more').onclick;
+document.querySelectorAll('[data-test-triage-more]').forEach(button => button.onclick = byId('simulation-more').onclick);
 const jobKinds = {scan:'Varredura', inventory:'Inventário', export:'Exportação'};
 const jobStates = {queued:'Na fila', running:'Em andamento', done:'Concluído', failed:'Falhou', skipped:'Ignorado', cancelled:'Cancelada'};
 
