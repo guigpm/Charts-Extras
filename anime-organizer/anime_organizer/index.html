@@ -102,18 +102,32 @@
             <div class="col-6 col-md-3">
               <label for="log-event" class="form-label">Evento</label>
               <select id="log-event" name="event" class="form-select">
-                <option value="organized">Novas adições</option>
                 <option value="all">Todos os eventos</option>
+                <option value="organized">Novas adições</option>
                 <option value="duplicate">Duplicatas</option>
                 <option value="conflict">Conflitos</option>
                 <option value="planned">Cópias previstas (TESTE)</option>
+              </select>
+            </div>
+            <div class="col-6 col-md-3">
+              <label for="log-status" class="form-label">Status</label>
+              <select id="log-status" name="status" class="form-select">
+                <option value="all">Todos os status</option>
+                <option value="new" selected>Novo</option>
+                <option value="replaced">Substituído</option>
+                <option value="awaiting_analysis">Esperando análise</option>
+                <option value="awaiting_review">Aguardando revisão</option>
+                <option value="not_copied">Não copiado</option>
+                <option value="duplicate">Já na biblioteca</option>
+                <option value="conflict">Conflito</option>
+                <option value="planned">Previsto em TESTE</option>
               </select>
             </div>
             <div class="col-auto"><button class="btn btn-outline-secondary">Buscar</button></div>
           </form>
           <div class="table-responsive">
             <table class="table table-sm table-hover align-middle" aria-label="Eventos da biblioteca">
-              <thead><tr><th>Data e hora</th><th>Evento</th><th>Varredura</th><th>Anime</th><th>Origem</th>
+              <thead><tr><th>Data e hora</th><th>Evento</th><th>Status</th><th>Varredura</th><th>Anime</th><th>Origem</th>
                 <th>Destino</th><th>Regra aplicada</th><th>Extensão</th></tr></thead>
               <tbody id="log-rows"></tbody>
             </table>
@@ -570,7 +584,8 @@ function runLine(row, parent) {
     button.onclick = () => {
       byId('log-task').value = row.id;
       byId('log-query').value = '';
-      byId('log-event').value = row.dry ? 'planned' : 'organized';
+      byId('log-event').value = 'all';
+      byId('log-status').value = row.dry ? 'planned' : 'new';
       bootstrap.Tab.getOrCreateInstance(byId('logs-tab')).show();
       loadLibraryLogs();
     };
@@ -634,7 +649,14 @@ function searchableLog(name, url, render) {
 }
 const logLabels = {
   organized:['Adicionado','table-success'], duplicate:['Duplicata','table-warning'],
-  conflict:['Conflito','table-danger'], planned:['Previsto em TESTE','table-info']
+  conflict:['Conflito','table-danger'], planned:['Simulação','table-info'],
+  replaced:['Sobrescrita','table-warning'], awaiting_analysis:['Varredura','table-warning'],
+  awaiting_review:['Triagem','table-primary'], not_copied:['Varredura','table-secondary']
+};
+const logStatusLabels = {
+  new:'Novo', replaced:'Substituído', awaiting_analysis:'Esperando análise',
+  awaiting_review:'Aguardando revisão', not_copied:'Não copiado',
+  duplicate:'Já na biblioteca', conflict:'Conflito', planned:'Previsto em TESTE'
 };
 let logOffset = 0;
 let logRequest = 0;
@@ -663,8 +685,8 @@ async function loadLibraryLogs(append = false) {
       const season = record.season == null ? '' : ' · T' + record.season + ' E' + record.episode;
       const scan = record.task ? '#' + record.task : record.operation === 'manual' ? 'Manual' :
         record.operation === 'scan' ? 'Sem ID' : 'Anterior à vinculação';
-      const values = [localDate(record.created), label, scan, (record.title || '—') + season,
-        record.path ? record.origin + ' · ' + record.path : '—', record.destination || record.message || '—',
+      const values = [localDate(record.created), label, logStatusLabels[record.status], scan, (record.title || '—') + season,
+        record.path ? record.origin + ' · ' + record.path : '—', record.destination || resultReason[record.message] || record.message || '—',
         record.rule || '—', record.extension || '—'];
       for (const value of values) element('td', value, row).className = 'text-break';
     }
@@ -681,6 +703,8 @@ byId('log-filters').onsubmit = event => {
   event.preventDefault();
   loadLibraryLogs();
 };
+byId('log-event').onchange = () => { byId('log-status').value = 'all'; };
+byId('log-status').onchange = () => { byId('log-event').value = 'all'; };
 byId('more-logs').onclick = () => loadLibraryLogs(true);
 byId('logs-tab').addEventListener('shown.bs.tab', () => {
   if (!logFilters) loadLibraryLogs();

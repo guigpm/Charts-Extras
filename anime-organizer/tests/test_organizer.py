@@ -276,8 +276,8 @@ class OrganizerTest(unittest.TestCase):
             added = client.get(f"/api/logs?task={scan}&q=Anime", auth=credentials).json()
             self.assertEqual(len(added), 1)
             row = added[0]
-            self.assertEqual((row["event"], row["task"], row["operation"], row["rule"], row["extension"]),
-                             ("organized", scan, "scan", "anime", ".mkv"))
+            self.assertEqual((row["event"], row["status"], row["task"], row["operation"], row["rule"], row["extension"]),
+                             ("organized", "new", scan, "scan", "anime", ".mkv"))
             self.assertEqual((row["origin"], row["path"], row["title"]), ("Origem 1", self.original.name, "Anime"))
             self.assertIn("Anime - S01E01.mkv", row["destination"])
             duplicates = client.get(f"/api/logs?task={scan}&event=duplicate", auth=credentials).json()
@@ -285,6 +285,32 @@ class OrganizerTest(unittest.TestCase):
             manual = client.get("/api/logs?q=Different", auth=credentials).json()
             self.assertEqual((manual[0]["operation"], manual[0]["task"]), ("manual", None))
             self.assertEqual(client.get("/api/logs?task=999", auth=credentials).json(), [])
+
+    def test_log_status_filter_distinguishes_pending_review_and_not_copied(self):
+        app = self.organizer(dry=False)
+        app.min_bytes = 2
+        incomplete = self.source / "Anime S01E02.mkv"
+        incomplete.write_bytes(b"x")
+        excluded = self.source / "Other S01E01.mkv"
+        excluded.write_bytes(b"excluded media")
+        with app.db() as db:
+            db.execute("INSERT INTO content_decisions(source,path,category) VALUES (?,?,'non_anime_series')",
+                       (str(self.source), excluded.name))
+        task = app.enqueue("scan")
+        app.step()
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(app, credentials, False)) as client:
+            for status, path in [("awaiting_analysis", incomplete.name), ("awaiting_review", self.original.name),
+                                 ("not_copied", excluded.name)]:
+                response = client.get("/api/logs", params={"task": task, "event": "all", "status": status},
+                                      auth=credentials)
+                self.assertEqual([(row["status"], row["path"]) for row in response.json()], [(status, path)])
+            def replacements():
+                return client.get("/api/logs?event=all&status=replaced", auth=credentials).json()
+            self.assertEqual(replacements(), [])
+            with app.db() as db:
+                db.execute("INSERT INTO history(event,detail,task) VALUES ('replaced','{}',?)", (task,))
+            self.assertEqual(replacements()[0]["status"], "replaced")
 
     def test_scan_copies_new_video_before_verifying_library_candidate(self):
         app = self.organizer(dry=False, auto=True)

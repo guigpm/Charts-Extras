@@ -240,3 +240,10 @@ abrir **Ver logs** no histórico. Cópias, duplicatas e conflitos usam
 cores e rótulos próprios. Cópias previstas são consultáveis pelo filtro
 de TESTE. Operações manuais são identificadas separadamente. Registros
 de versões anteriores continuam consultáveis sem número de varredura.
+
+A coluna **Status** separa **Novo**, **Substituído**, **Esperando
+análise**, **Aguardando revisão**, **Não copiado**, **Já na biblioteca**,
+**Conflito** e **Previsto em TESTE**. Os estados descrevem o resultado
+daquela execução. **Substituído** exige um registro de sobrescrita e está
+reservado para esse caso. A política de cópia continua sem sobrescrever
+episódios existentes.

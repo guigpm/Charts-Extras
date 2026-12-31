@@ -398,8 +398,12 @@ def create_app(organizer=None, credentials=None, start_worker=True):
 
     @app.get("/api/logs")
     def logs(q: str = "", task: int | None = None, offset: int = 0,
-             event: Literal["all", "organized", "duplicate", "conflict", "planned"] = "organized",
+             event: Literal["all", "organized", "duplicate", "conflict", "planned", "replaced",
+                             "awaiting_analysis", "awaiting_review", "not_copied"] | None = None,
+             status: Literal["all", "new", "replaced", "awaiting_analysis", "awaiting_review",
+                             "not_copied", "duplicate", "conflict", "planned"] = "all",
              state: Organizer = Depends(auth)):
+        event = event or ("organized" if status == "all" else "all")
         rows = state.rows("""WITH entries AS (
             SELECT h.id, h.task, h.operation, h.created,
                    CASE h.event WHEN 'filesystem_conflict' THEN 'conflict' ELSE h.event END AS event,
@@ -413,19 +417,31 @@ def create_app(organizer=None, credentials=None, start_worker=True):
                    coalesce(json_extract(h.detail,'$.message'),
                             CASE WHEN json_type(h.detail)='text' THEN json_extract(h.detail,'$') END) AS message
             FROM history h LEFT JOIN files f ON f.id=h.file
-            WHERE h.event IN ('organized','duplicate','conflict','filesystem_conflict')
+            WHERE h.event IN ('organized','duplicate','conflict','filesystem_conflict','replaced',
+                              'awaiting_analysis','awaiting_review','not_copied')
             UNION ALL
-            SELECT s.rowid,s.task,'test',t.finished,'planned',NULL,s.source,s.path,s.destination,
-                   NULL,NULL,NULL,NULL
+            SELECT s.rowid,s.task,'test',t.finished,
+                   CASE WHEN s.status='planned_copy' THEN 'planned'
+                        WHEN s.reason='already_in_library' THEN 'duplicate'
+                        WHEN s.reason IN ('incomplete_or_unstable','incomplete_download','torrent_api_unavailable',
+                                          'torrent_not_confirmed','torrent_incomplete') THEN 'awaiting_analysis'
+                        WHEN s.status='review' THEN 'awaiting_review'
+                        ELSE 'not_copied' END,
+                   NULL,s.source,s.path,s.destination,NULL,NULL,NULL,s.reason
             FROM simulation_results s JOIN tasks t ON t.id=s.task
-            WHERE s.status='planned_copy' AND t.status='done'
+            WHERE t.status='done' AND (s.status IN ('planned_copy','review') OR s.category LIKE 'anime_%'
+                   OR EXISTS (SELECT 1 FROM json_each(?) AS ext
+                              WHERE substr(lower(s.path),-length(ext.value))=ext.value))
+        ), outcomes AS (
+            SELECT *, CASE event WHEN 'organized' THEN 'new' ELSE event END AS status FROM entries
         )
-        SELECT * FROM entries
-        WHERE (? IS NULL OR task=?) AND (?='all' OR event=?)
+        SELECT * FROM outcomes
+        WHERE (? IS NULL OR task=?) AND (?='all' OR event=?) AND (?='all' OR status=?)
         AND (?='' OR instr(lower(coalesce(title,'') || ' ' || coalesce(path,'') || ' ' ||
              coalesce(destination,'') || ' ' || coalesce(rule,'') || ' ' || coalesce(message,'')),lower(?))>0)
         ORDER BY created DESC, id DESC, task DESC LIMIT 51 OFFSET ?""",
-                          (task, task, event, event, q.strip(), q.strip(), max(0, offset)))
+                          (json.dumps(sorted(state.videos)), task, task, event, event, status, status,
+                           q.strip(), q.strip(), max(0, offset)))
         origins = {str(root): f"Origem {index}" for index, root in enumerate(state.sources, 1)}
         for row in rows:
             row["origin"] = origins.get(row.pop("source"), "—")

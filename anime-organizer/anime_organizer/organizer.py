@@ -694,12 +694,12 @@ class Organizer:
         self.progress.phase("scanning", total)
         self.progress.update(done=reused, reused=reused)
         deferred = self.scan_batch(files, workers, partial(prepare, defer_confirmation=not dry or self.confirm_test_matches),
-                                   done=reused)
+                                   done=reused, task_id=task_id)
         if deferred:
             self.progress.phase("verifying_library", len(deferred))
-            self.scan_batch(deferred, workers, prepare)
+            self.scan_batch(deferred, workers, prepare, task_id=task_id)
 
-    def scan_batch(self, files, workers, prepare, *, done=0):
+    def scan_batch(self, files, workers, prepare, *, done=0, task_id=None):
         # Apply decisions in traversal order and drain the writer before the next phase.
         deferred = []
         if files:
@@ -725,6 +725,8 @@ class Organizer:
                         action = None
                     if self.simulation and action:
                         action = partial(self.checkpoint_action, action, root, path, stamp)
+                    elif task_id is not None and action:
+                        action = partial(self.log_scan_outcome, action, root, path, task_id)
                     if action:
                         writes.append(self.submit_write(action))
                     if len(writes) >= 256:
@@ -741,6 +743,29 @@ class Organizer:
         for write in writes:
             write.result()
         return deferred
+
+    def log_scan_outcome(self, action, root, path, task_id):
+        action()
+        if path.suffix.casefold() not in self.videos:
+            return
+        with self.db() as db:
+            row = db.execute("""SELECT d.reason,f.status,f.suggestion,f.context FROM downloads d
+                              LEFT JOIN files f ON d.source=f.source AND d.path=f.path
+                              WHERE d.source=? AND d.path=?""", (str(root), str(path))).fetchone()
+            if not row or row["reason"] in {"approved", "organized", "duplicate", "already_in_library"}:
+                return
+            if row["reason"] in {"incomplete_or_unstable", "incomplete_download", "torrent_api_unavailable",
+                                 "torrent_not_confirmed", "torrent_incomplete"}:
+                status = "awaiting_analysis"
+            elif row["status"] == "pending" and row["reason"] in {"review_required", "learned_rule", "admin_classified"}:
+                status = "awaiting_review"
+            else:
+                status = "not_copied"
+            detail = {"source": str(root), "path": str(path), "message": row["reason"],
+                      "title": json.loads(row["suggestion"] or "{}").get("title"),
+                      "rule": json.loads(row["context"] or "{}").get("rule")}
+            db.execute("INSERT INTO history(event,detail,task,operation) VALUES (?,?,?,'scan')",
+                       (status, json.dumps(detail), task_id))
 
     def record_blocked(self, root, path, category, reason, context):
         self.record(root, path, category, reason, context)
