@@ -736,6 +736,8 @@ class Organizer:
         if deferred:
             self.progress.phase("verifying_library", len(deferred))
             self.scan_batch(deferred, workers, prepare, task_id=task_id)
+        if not dry and self.automatic and self.preserve_existing:
+            self.learn_existing_rules(task_id, torrents, files)
 
     def scan_batch(self, files, workers, prepare, *, done=0, task_id=None):
         # Apply decisions in traversal order and drain the writer before the next phase.
@@ -1212,7 +1214,11 @@ class Organizer:
             rules = self.rows("SELECT * FROM rules WHERE pattern=? AND active=1",
                               (self.observed_rule_key(self.observed_criteria(path)),))
             if rules:
-                decision.update(json.loads(rules[0]["decision"]))
+                saved = json.loads(rules[0]["decision"])
+                if saved.get("learned_from") and not saved.get("user_confirmed"):
+                    rules = []
+                else:
+                    decision.update(saved)
         if rules:
             decision = self.resolve_rule_decision(decision)
         classification = "unknown"
@@ -1329,11 +1335,11 @@ class Organizer:
     def observed_rule_key(criteria):
         return "observed:" + json.dumps(criteria, ensure_ascii=False, separators=(",", ":"))
 
-    def rule_suggestions(self):
-        with self.db() as db:
-            hidden = {row["pattern"] for row in db.execute("SELECT pattern FROM deleted_rules UNION SELECT pattern FROM rules")}
+    def rule_suggestions(self, *, include_active=False, patterns=None):
+        hidden = set() if include_active else {row["pattern"] for row in self.rows(
+            "SELECT pattern FROM deleted_rules UNION SELECT pattern FROM rules")}
         suggestions = []
-        for criteria, matches in self.library_patterns().items():
+        for criteria, matches in (patterns if patterns is not None else self.library_patterns()).items():
             pattern = self.observed_rule_key(criteria)
             if pattern in hidden:
                 continue
@@ -1359,38 +1365,139 @@ class Organizer:
             return {**decision, "library_match": rows[0]["id"]}
         return decision
 
+    def pending_rule_files(self):
+        return self.rows("""SELECT f.id,f.path,f.source,f.context,d.reason FROM files f
+                            LEFT JOIN downloads d ON d.source=f.source AND d.path=f.path
+                            WHERE f.status='pending' AND f.packed IS NULL ORDER BY f.id""")
+
+    def inventory_rule_examples(self):
+        seasons = {}
+        for entry in self.rows("SELECT path FROM inventory"):
+            example = Path(entry["path"])
+            if len(example.parts) != 3:
+                continue
+            _, _, parsed = triage.media_name(example)
+            title = triage.normalized(parsed.get("title", ""))
+            season = parsed.get("season")
+            folder = triage.SEASON.fullmatch(example.parts[1])
+            if not title or not season or not folder or int(folder[1]) != season or not parsed.get("episode") or parsed.get("kind"):
+                continue
+            try:
+                template = triage.existing_name(example, season, 1)
+            except ValueError:
+                continue
+            key = (title, season)
+            seasons.setdefault(key, []).append((example, parsed["episode"], template))
+        examples = {}
+        for key, entries in seasons.items():
+            folders = {row[0].parent for row in entries}
+            templates = {row[2] for row in entries}
+            if len(folders) == len(templates) == 1 and len({row[1] for row in entries}) >= 2:
+                examples[key] = str(entries[0][0])
+        return examples
+
+    @serialized_write
+    def activate_observed_rules(self, candidates):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self.test_mode(db):
+                return {}
+            existing = {row["pattern"]: row for row in db.execute("SELECT pattern,decision,active FROM rules")}
+            deleted = {row["pattern"] for row in db.execute("SELECT pattern FROM deleted_rules")}
+            manual_titles = {triage.normalized(pattern) for pattern in existing.keys() | deleted
+                             if not pattern.startswith(("observed:", "movie:"))}
+            activated = {}
+            for pattern, decision in candidates.items():
+                if pattern in deleted or json.loads(pattern.removeprefix("observed:"))[0] in manual_titles:
+                    continue
+                prior = existing.get(pattern)
+                if prior:
+                    saved = json.loads(prior["decision"])
+                    if (not prior["active"] or saved.get("user_confirmed")
+                            or {k: v for k, v in saved.items() if k != "library_example"}
+                            != {k: v for k, v in decision.items() if k != "library_example"}):
+                        continue
+                    # Reuse the current indexed example within the already learned folder.
+                    if saved["library_example"] != decision["library_example"]:
+                        db.execute("UPDATE rules SET decision=? WHERE pattern=?", (json.dumps(decision), pattern))
+                    activated[pattern] = json.dumps(decision) if saved != decision else prior["decision"]
+                    continue
+                self.save_rule(db, pattern, decision, None, 5)
+                saved = db.execute("SELECT decision FROM rules WHERE pattern=?", (pattern,)).fetchone()["decision"]
+                activated[pattern] = saved
+                db.execute("INSERT INTO history(event,detail) VALUES ('rule_auto_learned',?)",
+                           (json.dumps({"pattern": pattern, "example": decision["library_example"]}),))
+            return activated
+
+    def learn_existing_rules(self, task_id, torrents, files):
+        self.progress.phase("learning_rules")
+        candidates = {}
+        observed = self.library_patterns()
+        for suggestion in self.rule_suggestions(include_active=True, patterns=observed):
+            source_season = json.loads(suggestion["pattern"].removeprefix("observed:"))[2]
+            if suggestion["verified"] and len(suggestion["examples"]) == 1 and source_season > 0:
+                decision = json.loads(suggestion["decision"])
+                decision["learned_from"] = "sha256"
+                candidates[suggestion["pattern"]] = decision
+        scanned = {(str(root), str(path)) for root, path in files}
+        pending = [row for row in self.pending_rule_files() if (row["source"], row["path"]) in scanned
+                   and row["reason"] in {"review_required", "learned_rule"}]
+        examples = self.inventory_rule_examples()
+        for row in pending:
+            path = Path(row["path"])
+            _, _, parsed = triage.media_name(path)
+            if not parsed.get("season") or not parsed.get("episode") or parsed.get("kind"):
+                continue
+            criteria = self.observed_criteria(path)
+            pattern = self.observed_rule_key(criteria)
+            example = examples.get((criteria[0], criteria[2]))
+            if not example or criteria in observed or pattern in candidates:
+                continue
+            placement = Path(example)
+            candidates[pattern] = {"title": placement.parts[0], "season": criteria[2],
+                                   "season_folder": placement.parts[1], "library_example": example,
+                                   "learned_from": "inventory"}
+        activated = self.activate_observed_rules(candidates)
+        if activated:
+            self.apply_rule_set(activated, pending, task_id, torrents, automatic=True)
+
     def apply_rule(self, pattern, task_id):
         rules = self.rows("SELECT decision FROM rules WHERE pattern=? AND active=1", (pattern,))
         if not rules:
             raise ValueError("The rule was removed or disabled")
-        saved = self.resolve_rule_decision(json.loads(rules[0]["decision"]))
         self.progress.phase("matching_rule")
+        pending = self.pending_rule_files()
+        torrents = self.torrents.fetch() if self.torrents else None
+        return self.apply_rule_set({pattern: rules[0]["decision"]}, pending, task_id, torrents)
+
+    def apply_rule_set(self, rules, pending, task_id, torrents, *, automatic=False):
+        decisions = {pattern: self.resolve_rule_decision(json.loads(saved)) for pattern, saved in rules.items()}
         candidates = []
-        for row in self.rows("SELECT id,path,source FROM files WHERE status='pending' AND packed IS NULL ORDER BY id"):
+        for row in pending:
+            if automatic and json.loads(row["context"]).get("rule"):
+                continue
             path = Path(row["path"])
             _, _, parsed = triage.media_name(path)
-            if pattern.startswith("movie:"):
-                matches = self.movie_rule(path) == pattern
-            elif pattern.startswith("observed:"):
-                matches = (not parsed.get("kind") and parsed.get("episode")
-                           and self.observed_rule_key(self.observed_criteria(path)) == pattern)
-            else:
-                matches = (parsed.get("season") is not None and parsed.get("episode") and not parsed.get("kind")
-                           and parsed.get("title", "").casefold() == pattern)
-            if matches:
-                candidates.append((row, {**parsed, **saved}))
+            keys = [self.movie_rule(path)]
+            if parsed.get("episode") and not parsed.get("kind"):
+                keys.append(self.observed_rule_key(self.observed_criteria(path)))
+                if parsed.get("season") is not None:
+                    keys.append(parsed.get("title", "").casefold())
+            pattern = next((key for key in keys if key in decisions), None)
+            if pattern is not None:
+                candidates.append((row, {**parsed, **decisions[pattern]}, pattern))
         self.progress.phase("applying_rule", len(candidates))
-        torrents = self.torrents.fetch() if self.torrents else None
         organized = conflicts = duplicates = 0
-        for done, (row, decision) in enumerate(candidates, 1):
+        for done, (row, decision, pattern) in enumerate(candidates, 1):
             self.progress.update(path=row["path"])
             try:
                 if self.torrents:
                     _, blocked = self.torrents.evidence(Path(row["source"]), Path(row["path"]), torrents)
                     if blocked:
                         raise ValueError(blocked)
-                status = self.approve(row["id"], decision, task_id=task_id, operation="apply_rule",
-                                      explicit_rule=(pattern, rules[0]["decision"]))
+                status = self.approve(row["id"], decision, task_id=task_id,
+                                      operation="scan" if automatic else "apply_rule",
+                                      explicit_rule=(pattern, rules[pattern]))
                 organized += status == "organized"
                 duplicates += status == "duplicate"
             except (OSError, ValueError) as error:
@@ -1398,7 +1505,7 @@ class Organizer:
                 self.audit(row["id"], "conflict", {"message": str(error), "rule": pattern,
                                                   "source": row["source"], "path": row["path"],
                                                   "title": decision.get("title")},
-                           task_id=task_id, operation="apply_rule")
+                           task_id=task_id, operation="scan" if automatic else "apply_rule")
             self.progress.update(done=done)
         return f"{organized} copiados · {duplicates} duplicados · {conflicts} em revisão"
 

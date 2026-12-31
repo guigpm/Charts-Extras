@@ -1015,6 +1015,55 @@ class OrganizerTest(unittest.TestCase):
             self.assertEqual(client.get("/api/rules", auth=credentials).json(), [])
         self.assertEqual(self.organizer(dry=False).rule_suggestions(), [])
 
+    def test_automatic_learning_uses_inventory_and_preserves_deleted_rule(self):
+        existing = self.library / "Anime/Season 01"
+        existing.mkdir(parents=True)
+        for episode in (3, 4):
+            (existing / f"Anime - S01E{episode:02d}.mkv").write_bytes(f"existing {episode}".encode())
+        uncertain = self.source / "Anime - 07.mkv"
+        uncertain.write_bytes(b"absolute numbering")
+        app = self.organizer(dry=False, auto=True)
+        app.scan()
+        self.assertEqual((existing / "Anime - S01E01.mkv").read_bytes(), self.original.read_bytes())
+        rules = app.rows("SELECT pattern,decision,active FROM rules")
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(json.loads(rules[0]["decision"])["learned_from"], "inventory")
+        self.assertEqual(rules[0]["active"], 1)
+        self.assertEqual(app.rows("SELECT path FROM files WHERE status='pending'"), [{"path": uncertain.name}])
+        later = self.source / "Anime S01E05.mkv"
+        later.write_bytes(b"new episode on a second scan")
+        app.scan()
+        self.assertEqual((existing / "Anime - S01E05.mkv").read_bytes(), later.read_bytes())
+        alternative = self.library / "Alternate/Season 01"
+        alternative.mkdir(parents=True)
+        (alternative / "Anime - S01E08.mkv").write_bytes(b"conflicting folder")
+        pending = self.source / "Anime S01E06.mkv"
+        pending.write_bytes(b"leave ambiguous episode pending")
+        app.scan()
+        self.assertFalse((existing / "Anime - S01E06.mkv").exists())
+        self.assertFalse((alternative / "Anime - S01E06.mkv").exists())
+        (alternative / "Anime - S01E08.mkv").unlink()
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(app, credentials, False)) as client:
+            response = client.post("/api/rules", auth=credentials,
+                                   json={"pattern": rules[0]["pattern"], "action": "delete"})
+            self.assertEqual(response.status_code, 200, response.text)
+        (self.source / "Anime S01E02.mkv").write_bytes(b"after deleting")
+        app.scan()
+        self.assertFalse((existing / "Anime - S01E02.mkv").exists())
+        self.assertEqual(app.rows("SELECT pattern FROM rules"), [])
+
+    def test_automatic_learning_uses_verified_pair_in_same_scan(self):
+        existing = self.library / "Anime remapped/S01"
+        existing.mkdir(parents=True)
+        (existing / "Anime remapped - S01E01.mkv").write_bytes(self.original.read_bytes())
+        second = self.source / "Anime S01E02.mkv"
+        second.write_bytes(b"unseen")
+        app = self.organizer(dry=False, auto=True)
+        app.scan()
+        self.assertEqual((existing / "Anime remapped - S01E02.mkv").read_bytes(), second.read_bytes())
+        self.assertEqual(json.loads(app.rows("SELECT decision FROM rules")[0]["decision"])["learned_from"], "sha256")
+
     def test_rule_disable_prevents_reuse_and_export_hides_inactive_rule(self):
         app = self.organizer(dry=False, auto=True)
         app.scan()

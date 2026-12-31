@@ -406,7 +406,8 @@ async function refresh() {
   document.querySelectorAll('[data-test-review]').forEach(node => node.hidden = !status.dry_run);
   const counts = status.files.map(row => row.status + ' ' + row.count).join(' · ');
   document.querySelectorAll('[data-operational],[data-test-hidden]').forEach(node => node.hidden = status.dry_run);
-  byId('status').textContent = (status.dry_run ? 'TESTE ativo · sem cópias'  : 'Gravação habilitada') + (counts ? ' · ' + counts : '');
+  const mode = status.dry_run ? 'TESTE ativo · sem cópias' : status.automatic ? 'Cópia automática habilitada' : 'Gravação habilitada · cópia automática desativada';
+  byId('status').textContent = mode + (counts ? ' · ' + counts : '');
   byId('sync').hidden = !status.rag;
   const sections = [
     ['approvals','/api/approvals'], ['library','/api/animes'], ['tasks','/api/tasks?active=true'],
@@ -561,7 +562,9 @@ async function refresh() {
     const observed = rule.pattern.startsWith('observed:');
     const [sourceTitle, group, sourceSeason] = observed ? JSON.parse(rule.pattern.slice('observed:'.length)) : [];
     const criterion = observed ? [sourceTitle, group, sourceSeason < 0 ? 'Numeração absoluta' : 'Temporada ' + sourceSeason].filter(Boolean).join(' · ') : rule.pattern;
-    const type = observed ? 'Observada na biblioteca' : rule.origin ? 'Ensinada' : 'Manual';
+    const type = decision.learned_from === 'sha256' ? 'Aprendida automaticamente por SHA-256' :
+      decision.learned_from === 'inventory' ? 'Aprendida automaticamente pelo inventário' :
+      observed ? 'Observada na biblioteca' : rule.origin ? 'Ensinada' : 'Manual';
     const state = rule.suggested ? (rule.ambiguous ? 'Destinos conflitantes' : rule.verified ? 'Sugestão por SHA-256' : 'Sugestão por amostra')
       : (rule.active ? 'Ativa' : 'Desativada') + ' · ' + rule.applied + ' aplicações';
     element('strong',criterion,card);
@@ -693,7 +696,7 @@ function renderQueue(tasks) {
 async function refreshQueue() {
   renderQueue(await api('/api/tasks?active=true'));
 }
-const phases = {matching_rule:'Buscando arquivos da regra', applying_rule:'Aplicando regra', preparing:'Preparando', count_library:'Contando arquivos da biblioteca', inventory:'Inventariando biblioteca',
+const phases = {learning_rules:'Aprendendo padrões da biblioteca', matching_rule:'Buscando arquivos da regra', applying_rule:'Aplicando regra', preparing:'Preparando', count_library:'Contando arquivos da biblioteca', inventory:'Inventariando biblioteca',
   torrent_status:'Consultando torrents', count_sources:'Contando arquivos nas origens', scanning:'Priorizando arquivos novos', verifying_library:'Verificando candidatos na biblioteca',
   checking_checkpoint:'Conferindo ponto de retomada', writing_report:'Gerando o resultado esperado', exporting:'Exportando Markdown'};
 function duration(seconds) {

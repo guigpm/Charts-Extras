@@ -295,3 +295,11 @@ automação de varredura está desativada. A tarefa verifica a integridade
 da origem, a confirmação de legenda e conflitos de destino, e informa
 o resultado no histórico. Arquivos novos entram nessa seleção depois
 de uma varredura.
+
+Em modo operacional, habilite **Automatically organize confirmed rules**
+no chart para aprender e aplicar regras sem cadastrá-las série por série.
+O app usa pares idênticos confirmados por SHA-256 ou episódios da mesma
+temporada e título no inventário com pelo menos dois números distintos,
+pasta única e convenção de nome consistente. Regras geradas são revistas
+em cada varredura. Se a evidência ficar ambígua, os arquivos ficam
+pendentes. Amostras e numeração absoluta continuam como sugestões.

@@ -557,6 +557,8 @@ def create_app(organizer=None, credentials=None, start_worker=True):
                             decision.pop("season_folder", None)
                 except ValueError as error:
                     raise HTTPException(400, str(error)) from error
+                if decision.get("learned_from"):
+                    decision["user_confirmed"] = True
                 state.save_rule(db, pattern, decision, prior["origin"] if prior else None, prior["priority"] if prior else 10)
                 active = update.action == "enable" or (prior and prior["active"])
                 db.execute("UPDATE rules SET active=? WHERE pattern=?", (bool(active), pattern))
