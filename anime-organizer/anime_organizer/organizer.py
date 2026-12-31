@@ -917,9 +917,12 @@ class Organizer:
                 return {"task": None, "summary": [], "items": []}
             summary = db.execute("""SELECT status,count(*) AS count,sum(bytes) AS bytes FROM simulation_results
                                   WHERE task=? GROUP BY status""", (tasks["id"],))
-            items = db.execute("""SELECT source,path,category,status,reason,destination,bytes,folder_matches FROM simulation_results
-                                WHERE task=? ORDER BY CASE status WHEN 'planned_copy' THEN 0 WHEN 'review' THEN 1
-                                WHEN 'blocked' THEN 2 ELSE 3 END, source, path LIMIT 100 OFFSET ?""",
+            items = db.execute("""SELECT s.source,s.path,s.category,s.status,s.reason,s.destination,s.bytes,s.folder_matches,
+                                       c.category AS manual_category
+                                FROM simulation_results s
+                                LEFT JOIN content_decisions c ON c.source=s.source AND c.path=s.path
+                                WHERE s.task=? ORDER BY CASE s.status WHEN 'planned_copy' THEN 0 WHEN 'review' THEN 1
+                                WHEN 'blocked' THEN 2 ELSE 3 END, s.source, s.path LIMIT 100 OFFSET ?""",
                                (tasks["id"], offset))
             return {"task": dict(tasks), "summary": [dict(row) for row in summary], "items": [{**dict(row), "folder_matches": json.loads(row["folder_matches"])} for row in items]}
 

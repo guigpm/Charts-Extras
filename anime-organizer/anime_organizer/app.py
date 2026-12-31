@@ -352,8 +352,9 @@ def create_app(organizer=None, credentials=None, start_worker=True):
 
     @app.get("/api/downloads")
     def downloads(offset: int = 0, category: str = "", state: Organizer = Depends(auth)):
-        return state.rows("""SELECT source,path,category,reason,evidence FROM downloads
-                             WHERE ?='' OR category=? ORDER BY updated DESC,path LIMIT 100 OFFSET ?""",
+        return state.rows("""SELECT d.source,d.path,d.category,d.reason,d.evidence,c.category AS manual_category
+                             FROM downloads d LEFT JOIN content_decisions c ON c.source=d.source AND c.path=d.path
+                             WHERE ?='' OR d.category=? ORDER BY d.updated DESC,d.path LIMIT 100 OFFSET ?""",
                           (category, category, max(0, offset)))
 
     @app.get("/api/metadata/settings")

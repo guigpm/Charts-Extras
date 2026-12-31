@@ -258,3 +258,8 @@ inteiro continua disponível e é usada na operação real. Um par com
 numeração compatível pode guardar a pasta, a temporada e um exemplo
 de nome no SQLite. Essas observações preenchem sugestões de episódios
 novos, preservando regras explícitas e sem autorizar cópias por si só.
+
+A seleção em **Classificação** permanece durante a atualização do painel. Ao
+salvar, o formulário exibe a decisão registrada imediatamente. O resultado
+estimado e o destino são recalculados na próxima varredura. **Deixar para
+revisão** retira a decisão manual.

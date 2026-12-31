@@ -290,7 +290,7 @@ function metadataLookup(row, parent) {
   const group = element('select','',element('label','Buscar como',options));
   element('option','Série',group).value = 'series';
   element('option','Filme',group).value = 'movies';
-  if (row.category?.endsWith('_movie')) group.value = 'movies';
+  if ((row.manual_category ?? row.category)?.endsWith('_movie')) group.value = 'movies';
   const search = field(options,'Título para pesquisa (opcional)','metadata_title','');
   const button = element('button','Consultar fontes',options);
   button.type = 'button';
@@ -315,14 +315,32 @@ function metadataLookup(row, parent) {
     finally { button.disabled = false; }
   };
 }
+const classificationDrafts = new Map();
 function contentControls(row, parent) {
   if (!/\.(mkv|mp4|webm|avi|mov|m4v|ts)$/i.test(row.path) || ['game','software','auxiliary','archive'].includes(row.category)) return;
   const select = element('select','',element('label','Classificação',parent));
   for (const [category,label] of Object.entries(contentLabels)) element('option',label,select).value = category;
-  select.value = contentLabels[row.category] ? row.category : 'unknown';
+  const key = JSON.stringify([row.source, row.path]);
+  const category = Object.hasOwn(row, 'manual_category') ? row.manual_category : row.category;
+  const saved = Object.hasOwn(contentLabels, category) ? category : 'unknown';
+  select.value = classificationDrafts.get(key) ?? saved;
+  select.onchange = () => {
+    if (select.value === saved) classificationDrafts.delete(key);
+    else classificationDrafts.set(key, select.value);
+  };
   const save = element('button','Salvar classificação',parent);
   save.type = 'button';
-  save.onclick = () => act('/api/content-decisions',{source:row.source,path:row.path,category:select.value});
+  save.onclick = async () => {
+    const selected = select.value;
+    save.disabled = true;
+    try {
+      await act('/api/content-decisions', {source:row.source, path:row.path, category:selected}, () => {
+        if (classificationDrafts.get(key) === selected) classificationDrafts.delete(key);
+      });
+    } finally {
+      save.disabled = false;
+    }
+  };
   metadataLookup(row,parent);
 }
 async function refresh() {
@@ -783,8 +801,8 @@ async function refreshProgress() {
     setTimeout(refreshProgress, 1500);
   }
 }
-async function act(path, body={}) {
-  try { await api(path, body); await Promise.all([refresh(), loadSimulation(), loadRecentAdditions()]); byId('notice').textContent = path === '/api/content-decisions' ? 'Classificação salva. Faça uma nova varredura para atualizar a fila operacional.' : 'Operação registrada.'; }
+async function act(path, body={}, onSaved) {
+  try { await api(path, body); onSaved?.(); await Promise.all([refresh(), loadSimulation(), loadRecentAdditions()]); byId('notice').textContent = path === '/api/content-decisions' ? 'Classificação salva. Faça uma nova varredura para atualizar a fila operacional.' : 'Operação registrada.'; }
   catch(error){byId('notice').textContent = error.message;}
 }
 document.querySelectorAll('[data-op]').forEach(button => button.onclick = () => act(button.dataset.op));
