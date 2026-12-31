@@ -231,3 +231,12 @@ encaminhamento dos novos. Cópias automáticas autorizadas nessa
 primeira etapa são publicadas antes da segunda. Cópias idênticas
 já presentes são registradas sem nova cópia. O TESTE rápido continua
 marcando candidatos para revisão sem ler os vídeos inteiros.
+
+## Logs da biblioteca
+
+A aba **Logs** abre com o filtro **Novas adições**. Informe o número de
+uma varredura e filtre por anime, caminho ou regra. Também é possível
+abrir **Ver logs** no histórico. Cópias, duplicatas e conflitos usam
+cores e rótulos próprios. Cópias previstas são consultáveis pelo filtro
+de TESTE. Operações manuais são identificadas separadamente. Registros
+de versões anteriores continuam consultáveis sem número de varredura.

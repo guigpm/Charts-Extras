@@ -396,6 +396,45 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             db.execute("INSERT INTO history(file,event) VALUES (?, 'reprocess_requested')", (identity,))
         return {"id": state.enqueue("scan", dry=True)}
 
+    @app.get("/api/logs")
+    def logs(q: str = "", task: int | None = None, offset: int = 0,
+             event: Literal["all", "organized", "duplicate", "conflict", "planned"] = "organized",
+             state: Organizer = Depends(auth)):
+        rows = state.rows("""WITH entries AS (
+            SELECT h.id, h.task, h.operation, h.created,
+                   CASE h.event WHEN 'filesystem_conflict' THEN 'conflict' ELSE h.event END AS event,
+                   json_extract(h.detail,'$.title') AS title,
+                   coalesce(json_extract(h.detail,'$.source'), f.source) AS source,
+                   coalesce(json_extract(h.detail,'$.path'), f.path) AS path,
+                   json_extract(h.detail,'$.destination') AS destination,
+                   json_extract(h.detail,'$.rule') AS rule,
+                   json_extract(h.detail,'$.season') AS season,
+                   json_extract(h.detail,'$.episode') AS episode,
+                   coalesce(json_extract(h.detail,'$.message'),
+                            CASE WHEN json_type(h.detail)='text' THEN json_extract(h.detail,'$') END) AS message
+            FROM history h LEFT JOIN files f ON f.id=h.file
+            WHERE h.event IN ('organized','duplicate','conflict','filesystem_conflict')
+            UNION ALL
+            SELECT s.rowid,s.task,'test',t.finished,'planned',NULL,s.source,s.path,s.destination,
+                   NULL,NULL,NULL,NULL
+            FROM simulation_results s JOIN tasks t ON t.id=s.task
+            WHERE s.status='planned_copy' AND t.status='done'
+        )
+        SELECT * FROM entries
+        WHERE (? IS NULL OR task=?) AND (?='all' OR event=?)
+        AND (?='' OR instr(lower(coalesce(title,'') || ' ' || coalesce(path,'') || ' ' ||
+             coalesce(destination,'') || ' ' || coalesce(rule,'') || ' ' || coalesce(message,'')),lower(?))>0)
+        ORDER BY created DESC, id DESC, task DESC LIMIT 51 OFFSET ?""",
+                          (task, task, event, event, q.strip(), q.strip(), max(0, offset)))
+        origins = {str(root): f"Origem {index}" for index, root in enumerate(state.sources, 1)}
+        for row in rows:
+            row["origin"] = origins.get(row.pop("source"), "—")
+            path = row["destination"] or row["path"] or ""
+            row["extension"] = Path(path).suffix.lower()
+            if not row["title"] and row["destination"]:
+                row["title"] = Path(row["destination"]).parts[0]
+        return rows
+
     @app.get("/api/history")
     def history(state: Organizer = Depends(auth)):
         return state.rows("SELECT * FROM history ORDER BY id DESC LIMIT 100")
@@ -475,10 +514,10 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         try:
             return {"status": state.approve(identity, decision.model_dump())}
         except ValueError as error:
-            state.audit(identity, "conflict", str(error))
+            state.audit(identity, "conflict", str(error), operation="manual")
             raise HTTPException(409, str(error)) from error
         except OSError as error:
-            state.audit(identity, "filesystem_conflict", type(error).__name__)
+            state.audit(identity, "filesystem_conflict", type(error).__name__, operation="manual")
             raise HTTPException(409, "Filesystem operation failed. Check space, permissions and destination.") from error
 
     @app.post("/api/approvals/{identity}/suggest")

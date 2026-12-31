@@ -216,7 +216,7 @@ class Organizer:
             migrations = {
                 "files": {"classification": "TEXT NOT NULL DEFAULT 'unknown'", "context": "TEXT NOT NULL DEFAULT '{}'",
                           "packed": "TEXT"},
-                "history": {"detail": "TEXT"},
+                "history": {"detail": "TEXT", "task": "INTEGER", "operation": "TEXT"},
                 "simulation_results": {"folder_matches": "TEXT NOT NULL DEFAULT '[]'"},
                 "inventory": {"sha256": "TEXT"},
                 "file_analysis": {"saved_ns": "INTEGER NOT NULL DEFAULT 0", "sample_sha256": "TEXT NOT NULL DEFAULT ''", "library_candidate": "TEXT"},
@@ -230,6 +230,7 @@ class Organizer:
                     if name not in present:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
             db.execute("CREATE INDEX IF NOT EXISTS inventory_sha256 ON inventory(sha256)")
+            db.execute("CREATE INDEX IF NOT EXISTS history_task_event ON history(task,event,id)")
             db.execute("DELETE FROM metadata_lookup_cache WHERE expires_at<=unixepoch()")
             db.execute("UPDATE rules SET created=updated WHERE created IS NULL")
             db.execute("UPDATE tasks SET status='queued',resumes=resumes+1 WHERE status='running'")
@@ -459,7 +460,7 @@ class Organizer:
                 if task["dry"] or test_at_start:
                     self.simulate(task["id"])
                 else:
-                    self.scan()
+                    self.scan(task_id=task["id"])
             elif test_at_start:
                 status, detail = "skipped", "test_mode"
             elif task["kind"] == "inventory":
@@ -656,7 +657,7 @@ class Organizer:
                 preferred = best["title"]
         return (matches + alternatives)[:10], preferred
 
-    def scan(self, dry=False, *, refresh_inventory=True, workers=None):
+    def scan(self, dry=False, *, refresh_inventory=True, workers=None, task_id=None):
         workers = self.scan_workers() if workers is None else workers
         self.progress.update(workers=workers)
         if refresh_inventory:
@@ -668,7 +669,7 @@ class Organizer:
         self.progress.phase("torrent_status")
         torrents = self.torrents.fetch() if self.torrents else None
         dry = dry or self.dry
-        prepare = partial(self.prepare_scan_file, dry=dry, torrents=torrents)
+        prepare = partial(self.prepare_scan_file, dry=dry, torrents=torrents, task_id=task_id)
         files = self.enumerate_files(self.sources, "count_sources",
                                      ignored_dirs={name.casefold() for name in self.ignored_directories()})
         checkpoints = {}
@@ -745,7 +746,7 @@ class Organizer:
         self.record(root, path, category, reason, context)
         self.block_pending(root, path)
 
-    def prepare_scan_file(self, root, relative, *, dry, torrents, defer_confirmation=False):
+    def prepare_scan_file(self, root, relative, *, dry, torrents, defer_confirmation=False, task_id=None):
         category, reason = triage.classify(relative, self.videos, self.subtitles, self.excluded)
         torrent, blocked = self.torrents.evidence(root, relative, torrents) if self.torrents else (None, None)
         context = {"parent": str(relative.parent), "torrent": torrent}
@@ -756,7 +757,7 @@ class Organizer:
             return partial(self.record_blocked, root, relative, category, blocked, context)
         if reason == "anime_identity_unconfirmed":
             return self.prepare_inspection(str(root), root, relative, dry, torrent=torrent,
-                                           defer_confirmation=defer_confirmation)
+                                           defer_confirmation=defer_confirmation, task_id=task_id)
         if category == "archive":
             if not dry:
                 return partial(self.scan_archive, root, relative, torrent=torrent)
@@ -1069,7 +1070,7 @@ class Organizer:
         if action:
             action()
 
-    def prepare_inspection(self, source, root, path, dry, *, packed=None, torrent=None, defer_confirmation=False):
+    def prepare_inspection(self, source, root, path, dry, *, packed=None, torrent=None, defer_confirmation=False, task_id=None):
         display = f"{packed['archive']} :: {path}" if packed else str(path)
         manual = self.content_decision(source, display)
         if manual and manual not in triage.ANIME:
@@ -1106,18 +1107,19 @@ class Organizer:
                 if match and (dry or match[1]):
                     context["library_match"], confirmed = match
                     reason = "already_in_library" if confirmed else "candidate_in_library"
-                    record = self.record if dry else self.record_blocked
-                    return partial(record, source, display, manual or "unknown", reason, context)
+                    if dry:
+                        return partial(self.record, source, display, manual or "unknown", reason, context)
+                    return partial(self.record_verified_duplicate, source, display, manual or "unknown", context, task_id)
         except (ValueError, OSError):
             return
         if not packed:
             matches, preferred = self.folder_matches(path, manual)
             context["folder_matches"] = matches
             context["preferred_folder"] = preferred
-        return partial(self.finish_inspection, source, path, dry, packed, display, mark, actual[2], evidence, context)
+        return partial(self.finish_inspection, source, path, dry, packed, display, mark, actual[2], evidence, context, task_id)
 
     @serialized_write
-    def finish_inspection(self, source, path, dry, packed, display, mark, size, evidence, context):
+    def finish_inspection(self, source, path, dry, packed, display, mark, size, evidence, context, task_id):
         manual = self.content_decision(source, display)
         if manual and manual not in triage.ANIME:
             self.record_blocked(source, display, manual, "admin_excluded", context)
@@ -1173,9 +1175,10 @@ class Organizer:
                   json.dumps(context), json.dumps({**packed, "member": str(path)}) if packed else None)).fetchone()
         if row and decision and self.automatic and rules and not dry and not packed and not manual and any(item["confirmed"] for item in evidence):
             try:
-                self.approve(row["id"], decision)
+                self.approve(row["id"], decision, task_id=task_id, operation="scan")
             except (OSError, ValueError) as error:
-                self.audit(row["id"], "conflict", str(error))
+                self.audit(row["id"], "conflict", {"message": str(error), "title": decision.get("title"),
+                                                    "rule": context["rule"]}, task_id=task_id, operation="scan")
 
     @contextmanager
     def source_material(self, row):
@@ -1202,10 +1205,17 @@ class Organizer:
                 yield work, member, marker, True
 
     @serialized_write
-    def audit(self, identity, event, detail):
+    def record_verified_duplicate(self, source, path, category, context, task_id):
+        self.record_blocked(source, path, category, "already_in_library", context)
+        destination = context["library_match"]
+        self.audit(None, "duplicate", {"source": source, "path": path, "destination": destination,
+                                       "title": Path(destination).parts[0]}, task_id=task_id, operation="scan")
+
+    @serialized_write
+    def audit(self, identity, event, detail, *, task_id=None, operation=None):
         with self.db() as db:
-            db.execute("INSERT INTO history(file,event,detail) VALUES (?,?,?)",
-                       (identity, event, json.dumps(detail, ensure_ascii=False)))
+            db.execute("INSERT INTO history(file,event,detail,task,operation) VALUES (?,?,?,?,?)",
+                       (identity, event, json.dumps(detail, ensure_ascii=False), task_id, operation))
 
     @staticmethod
     def movie_rule(path):
@@ -1293,7 +1303,7 @@ class Organizer:
         return {"destination": str(placement.destination), "exists": exists}
 
     @serialized_write
-    def approve(self, identity, decision):
+    def approve(self, identity, decision, *, task_id=None, operation="manual"):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             if self.test_mode(db):
@@ -1369,10 +1379,13 @@ class Organizer:
                        (status, str(destination), category, identity))
             db.execute("UPDATE downloads SET category=?,reason='approved' WHERE source=? AND path=?",
                        (category, row["source"], row["path"]))
-            db.execute("INSERT INTO history(file,event,detail) VALUES (?,?,?)",
-                       (identity, status, json.dumps({"destination": str(destination), "season": season,
-                                                     "episode": episode, "kind": kind, "library_example": str(example) if example else None})))
             rule = json.loads(row["context"]).get("rule")
+            detail = {"title": title, "source": row["source"], "path": row["path"],
+                      "destination": str(destination), "season": season, "episode": episode, "kind": kind,
+                      "rule": rule if operation == "scan" else None,
+                      "library_example": str(example) if example else None}
+            db.execute("INSERT INTO history(file,event,detail,task,operation) VALUES (?,?,?,?,?)",
+                       (identity, status, json.dumps(detail), task_id, operation))
             if rule:
                 db.execute("UPDATE rules SET applied=applied+1 WHERE pattern=?", (rule,))
             if special:

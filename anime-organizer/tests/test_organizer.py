@@ -256,6 +256,36 @@ class OrganizerTest(unittest.TestCase):
         self.assertGreater(triage.folder_score("Shingeki no Kyojin", "Shingeki no Kyojinx")[0], 0.90)
         self.assertEqual(triage.folder_score("Attack on Titan (2013)", "Attack on Titan (2023)")[0], 0)
 
+    def test_library_logs_filter_new_copies_by_scan_and_preserve_manual_events(self):
+        app = self.organizer(dry=False, auto=True)
+        with app.db() as db:
+            app.save_rule(db, "anime", {"title": "Anime"}, None, 10)
+        duplicate = self.source / "Anime S01E02.mkv"
+        duplicate.write_bytes(b"duplicate episode")
+        (self.library / "Renamed episode.mkv").write_bytes(duplicate.read_bytes())
+        scan = app.enqueue("scan")
+        app.step()
+
+        (self.source / "Different S01E01.mkv").write_bytes(b"manual episode")
+        app.scan()
+        identity = app.rows("SELECT id FROM files WHERE path='Different S01E01.mkv'")[0]["id"]
+        app.approve(identity, {**self.decision, "title": "Different", "remember": False})
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(app, credentials, False)) as client:
+            self.assertEqual(client.get("/api/logs").status_code, 401)
+            added = client.get(f"/api/logs?task={scan}&q=Anime", auth=credentials).json()
+            self.assertEqual(len(added), 1)
+            row = added[0]
+            self.assertEqual((row["event"], row["task"], row["operation"], row["rule"], row["extension"]),
+                             ("organized", scan, "scan", "anime", ".mkv"))
+            self.assertEqual((row["origin"], row["path"], row["title"]), ("Origem 1", self.original.name, "Anime"))
+            self.assertIn("Anime - S01E01.mkv", row["destination"])
+            duplicates = client.get(f"/api/logs?task={scan}&event=duplicate", auth=credentials).json()
+            self.assertEqual([row["destination"] for row in duplicates], ["Renamed episode.mkv"])
+            manual = client.get("/api/logs?q=Different", auth=credentials).json()
+            self.assertEqual((manual[0]["operation"], manual[0]["task"]), ("manual", None))
+            self.assertEqual(client.get("/api/logs?task=999", auth=credentials).json(), [])
+
     def test_scan_copies_new_video_before_verifying_library_candidate(self):
         app = self.organizer(dry=False, auto=True)
         duplicate = self.library / "Already there.mkv"

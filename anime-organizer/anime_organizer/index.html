@@ -15,6 +15,7 @@
       <button class="nav-link active" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#overview" aria-selected="true">Acompanhamento</button>
       <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#review">Triagem</button>
       <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#collection">Biblioteca</button>
+      <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" id="logs-tab" data-bs-target="#logs" aria-controls="logs">Logs</button>
       <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" id="settings-tab" data-bs-target="#settings" aria-controls="settings">Configuração</button>
     </nav>
   </aside>
@@ -84,6 +85,41 @@
         <section class="panel"><div class="d-flex justify-content-between gap-2 flex-wrap"><h2>Biblioteca organizada</h2>
           <button class="btn btn-outline-secondary" data-op="/api/rag/sync" id="sync">Exportar Markdown</button></div>
           <div id="library"></div>
+        </section>
+      </div>
+      <div class="tab-pane" id="logs" role="tabpanel" aria-labelledby="logs-tab">
+        <section class="panel">
+          <h2>Eventos da biblioteca</h2>
+          <form id="log-filters" class="row g-2 align-items-end mb-3">
+            <div class="col-12 col-md">
+              <label for="log-query" class="form-label">Anime, caminho ou regra</label>
+              <input id="log-query" name="q" class="form-control" type="search">
+            </div>
+            <div class="col-6 col-md-2">
+              <label for="log-task" class="form-label">Varredura nº</label>
+              <input id="log-task" name="task" class="form-control" type="number" min="1" placeholder="Todas">
+            </div>
+            <div class="col-6 col-md-3">
+              <label for="log-event" class="form-label">Evento</label>
+              <select id="log-event" name="event" class="form-select">
+                <option value="organized">Novas adições</option>
+                <option value="all">Todos os eventos</option>
+                <option value="duplicate">Duplicatas</option>
+                <option value="conflict">Conflitos</option>
+                <option value="planned">Cópias previstas (TESTE)</option>
+              </select>
+            </div>
+            <div class="col-auto"><button class="btn btn-outline-secondary">Buscar</button></div>
+          </form>
+          <div class="table-responsive">
+            <table class="table table-sm table-hover align-middle" aria-label="Eventos da biblioteca">
+              <thead><tr><th>Data e hora</th><th>Evento</th><th>Varredura</th><th>Anime</th><th>Origem</th>
+                <th>Destino</th><th>Regra aplicada</th><th>Extensão</th></tr></thead>
+              <tbody id="log-rows"></tbody>
+            </table>
+          </div>
+          <p id="log-feedback" class="text-body-secondary" role="status"></p>
+          <button id="more-logs" type="button" class="btn btn-outline-secondary" hidden>Carregar mais</button>
         </section>
       </div>
       <div class="tab-pane" id="settings" role="tabpanel" aria-labelledby="settings-tab">
@@ -528,6 +564,17 @@ function runLine(row, parent) {
   if (row.resumes) details.push('Retomadas: ' + row.resumes);
   if (row.detail) details.push(row.detail);
   element('p', details.join(' · '), parent);
+  if (row.kind === 'scan') {
+    const button = element('button', 'Ver logs', parent);
+    button.type = 'button';
+    button.onclick = () => {
+      byId('log-task').value = row.id;
+      byId('log-query').value = '';
+      byId('log-event').value = row.dry ? 'planned' : 'organized';
+      bootstrap.Tab.getOrCreateInstance(byId('logs-tab')).show();
+      loadLibraryLogs();
+    };
+  }
 }
 function analysisLine(row, parent) {
   element('strong', row.origin + ' · ' + row.path, parent);
@@ -585,6 +632,60 @@ function searchableLog(name, url, render) {
   more.onclick = () => update(true);
   return update;
 }
+const logLabels = {
+  organized:['Adicionado','table-success'], duplicate:['Duplicata','table-warning'],
+  conflict:['Conflito','table-danger'], planned:['Previsto em TESTE','table-info']
+};
+let logOffset = 0;
+let logRequest = 0;
+let logFilters;
+async function loadLibraryLogs(append = false) {
+  const feedback = byId('log-feedback');
+  const more = byId('more-logs');
+  const sequence = ++logRequest;
+  if (!append) {
+    logOffset = 0;
+    logFilters = new URLSearchParams(new FormData(byId('log-filters')));
+    if (!logFilters.get('task')) logFilters.delete('task');
+    byId('log-rows').replaceChildren();
+    more.hidden = true;
+  }
+  logFilters.set('offset', logOffset);
+  feedback.textContent = 'Buscando eventos…';
+  more.disabled = true;
+  try {
+    const rows = await api('/api/logs?' + logFilters);
+    if (sequence !== logRequest) return;
+    for (const record of rows.slice(0, 50)) {
+      const row = element('tr', '', byId('log-rows'));
+      const [label, color] = logLabels[record.event];
+      row.className = color;
+      const season = record.season == null ? '' : ' · T' + record.season + ' E' + record.episode;
+      const scan = record.task ? '#' + record.task : record.operation === 'manual' ? 'Manual' :
+        record.operation === 'scan' ? 'Sem ID' : 'Anterior à vinculação';
+      const values = [localDate(record.created), label, scan, (record.title || '—') + season,
+        record.path ? record.origin + ' · ' + record.path : '—', record.destination || record.message || '—',
+        record.rule || '—', record.extension || '—'];
+      for (const value of values) element('td', value, row).className = 'text-break';
+    }
+    logOffset += Math.min(rows.length, 50);
+    feedback.textContent = logOffset ? '' : 'Nenhum evento encontrado.';
+    more.hidden = rows.length <= 50;
+  } catch (error) {
+    if (sequence === logRequest) feedback.textContent = error.message;
+  } finally {
+    if (sequence === logRequest) more.disabled = false;
+  }
+}
+byId('log-filters').onsubmit = event => {
+  event.preventDefault();
+  loadLibraryLogs();
+};
+byId('more-logs').onclick = () => loadLibraryLogs(true);
+byId('logs-tab').addEventListener('shown.bs.tab', () => {
+  if (!logFilters) loadLibraryLogs();
+});
+
 const loadHistory = searchableLog('run', '/api/tasks/history', runLine);
 const loadAnalysis = searchableLog('analysis', '/api/analysis', analysisLine);
 let lastFinished = null;
