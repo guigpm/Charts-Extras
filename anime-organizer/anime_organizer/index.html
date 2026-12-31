@@ -207,7 +207,7 @@
           <p class="text-body-secondary">Na busca de pastas, tem prioridade a primeira fonte da sua lista que encontrar uma correspondência.</p>
           <div id="metadata-settings"></div>
         </section>
-        <section class="panel" data-test-hidden><h2>Regras aprendidas</h2><div id="rules"></div></section>
+        <section class="panel"><h2>Regras e sugestões</h2><div id="rules"></div></section>
       </div>
     </div>
   </main>
@@ -552,17 +552,48 @@ async function refresh() {
   showEmptyReviewGroups(approvalGroups, 'Nenhum arquivo aguardando aprovação.');
   showEmptyReviewGroups(downloadGroups, 'Nenhum download nesta categoria.');
   for (const row of inventory) element('p',row.path,byId('inventory'));
+  const ruleList = byId('rules');
+  if (status.dry_run && rules.length) element('p','Desative TESTE para editar, ativar ou aplicar regras.',ruleList);
+  if (!rules.length) element('p','Nenhuma regra ou sugestão registrada.',ruleList);
   for (const rule of rules) {
-    const card = element('article','',byId('rules'));
+    const card = element('article','',ruleList);
     const decision = JSON.parse(rule.decision);
-    element('p',rule.pattern+' · '+(rule.active ? 'Ativa' : 'Desativada')+' · '+rule.applied+' aplicações',card);
-    const title = field(card,'Nome de destino','rule_title',decision.title);
-    const save = element('button','Salvar',card);
-    save.onclick = () => act('/api/rules',{pattern:rule.pattern,action:'save',title:title.value});
-    const change = element('button',rule.active ? 'Desativar' : 'Ativar',card);
-    change.onclick = () => act('/api/rules',{pattern:rule.pattern,action:rule.active ? 'disable' : 'enable'});
+    const observed = rule.pattern.startsWith('observed:');
+    const [sourceTitle, group, sourceSeason] = observed ? JSON.parse(rule.pattern.slice('observed:'.length)) : [];
+    const criterion = observed ? [sourceTitle, group, sourceSeason < 0 ? 'Numeração absoluta' : 'Temporada ' + sourceSeason].filter(Boolean).join(' · ') : rule.pattern;
+    const type = observed ? 'Observada na biblioteca' : rule.origin ? 'Ensinada' : 'Manual';
+    const state = rule.suggested ? (rule.ambiguous ? 'Destinos conflitantes' : rule.verified ? 'Sugestão por SHA-256' : 'Sugestão por amostra')
+      : (rule.active ? 'Ativa' : 'Desativada') + ' · ' + rule.applied + ' aplicações';
+    element('strong',criterion,card);
+    element('p',type+' · '+state,card);
+    const examples = rule.examples || (decision.library_example ? [decision.library_example] : []);
+    for (const example of examples) element('p',example,card);
+    if (!rule.ambiguous) {
+      const title = field(card,'Nome de destino','rule_title',decision.title);
+      const movie = rule.pattern.startsWith('movie:');
+      const season = movie ? null : field(card,'Temporada de destino','rule_season',decision.season ?? '', 'number');
+      const folder = movie ? null : field(card,'Pasta de destino da temporada','rule_folder',decision.season_folder || '');
+      if (folder) folder.placeholder = 'Season 01 ou S01';
+      const episode = movie ? field(card,'Episódio especial','rule_episode',decision.episode ?? '', 'number') : null;
+      const payload = action => ({pattern:rule.pattern, action, title:title.value,
+        ...(season ? {season:season.value ? Number(season.value) : null, season_folder:folder.value} : {}),
+        ...(episode?.value ? {episode:Number(episode.value)} : {})});
+      element('button','Salvar edição',card).onclick = () => act('/api/rules',payload('save'));
+      element('button',rule.active ? 'Desativar' : 'Ativar',card).onclick = () => act('/api/rules',
+        rule.active ? {pattern:rule.pattern,action:'disable'} : payload('enable'));
+      const apply = element('button',rule.active ? 'Aplicar agora' : 'Ativar e aplicar agora',card);
+      apply.disabled = status.dry_run;
+      apply.onclick = () => {
+        if (confirm('Aplicar a regra aos arquivos pendentes compatíveis e copiar para a biblioteca?')) {
+          act('/api/rules',rule.active ? {pattern:rule.pattern,action:'apply'} : {...payload('enable'),apply_now:true});
+        }
+      };
+    }
     const remove = element('button','Excluir regra',card);
-    remove.onclick = () => { if (confirm('Excluir esta regra?')) act('/api/rules',{pattern:rule.pattern,action:'delete'}); };
+    remove.onclick = () => {
+      if (confirm('Excluir esta regra e impedir que ela reapareça como sugestão?')) act('/api/rules',{pattern:rule.pattern,action:'delete'});
+    };
+    if (status.dry_run) card.querySelectorAll('input,button').forEach(control => control.disabled = true);
   }
   for (const row of library) element('p',row.destination,byId('library'));
   if (results[3].status === 'fulfilled') renderQueue(tasks);
@@ -628,7 +659,7 @@ async function loadSimulation(append=false) {
 }
 byId('simulation-more').onclick = () => loadSimulation(true).catch(error => byId('notice').textContent = error.message);
 document.querySelectorAll('[data-test-triage-more]').forEach(button => button.onclick = byId('simulation-more').onclick);
-const jobKinds = {scan:'Varredura', inventory:'Inventário', export:'Exportação'};
+const jobKinds = {apply_rule:'Aplicação de regra',scan:'Varredura', inventory:'Inventário', export:'Exportação'};
 const jobStates = {queued:'Na fila', running:'Em andamento', done:'Concluído', failed:'Falhou', skipped:'Ignorado', cancelled:'Cancelada'};
 
 function renderQueue(tasks) {
@@ -662,7 +693,7 @@ function renderQueue(tasks) {
 async function refreshQueue() {
   renderQueue(await api('/api/tasks?active=true'));
 }
-const phases = {preparing:'Preparando', count_library:'Contando arquivos da biblioteca', inventory:'Inventariando biblioteca',
+const phases = {matching_rule:'Buscando arquivos da regra', applying_rule:'Aplicando regra', preparing:'Preparando', count_library:'Contando arquivos da biblioteca', inventory:'Inventariando biblioteca',
   torrent_status:'Consultando torrents', count_sources:'Contando arquivos nas origens', scanning:'Priorizando arquivos novos', verifying_library:'Verificando candidatos na biblioteca',
   checking_checkpoint:'Conferindo ponto de retomada', writing_report:'Gerando o resultado esperado', exporting:'Exportando Markdown'};
 function duration(seconds) {
@@ -710,7 +741,7 @@ function runLine(row, parent) {
   if (row.resumes) details.push('Retomadas: ' + row.resumes);
   if (row.detail) details.push(row.detail);
   element('p', details.join(' · '), parent);
-  if (row.kind === 'scan') {
+  if (['scan','apply_rule'].includes(row.kind)) {
     const button = element('button', 'Ver logs', parent);
     button.type = 'button';
     button.onclick = () => {

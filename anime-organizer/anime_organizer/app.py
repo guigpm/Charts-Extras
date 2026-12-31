@@ -24,7 +24,7 @@ from .organizer import MAX_SCAN_WORKERS, Organizer, sqlite_busy
 from .media import safe_component
 from .torrents import TorrentInventory
 from .metadata import MetadataSources
-from .triage import media_name, review_group
+from .triage import SEASON, media_name, review_group
 
 
 basic = HTTPBasic()
@@ -93,7 +93,10 @@ class MetadataLookup(BaseModel):
 
 class RuleUpdate(BaseModel):
     pattern: str = Field(min_length=1, max_length=512)
-    action: Literal["save", "enable", "disable", "delete"]
+    action: Literal["save", "enable", "disable", "delete", "apply"]
+    apply_now: bool = False
+    season: int | None = Field(default=None, ge=1, le=99)
+    season_folder: str | None = Field(default=None, max_length=180)
     title: str | None = Field(default=None, max_length=180)
     episode: int | None = Field(default=None, ge=1, le=9999)
 
@@ -312,6 +315,7 @@ def create_app(organizer=None, credentials=None, start_worker=True):
                              ELSE finished END - started AS elapsed_seconds
                              FROM tasks WHERE instr(lower('#' || id || ' ' || kind || ' ' || status || ' ' ||
                              CASE kind WHEN 'scan' THEN 'varredura' WHEN 'inventory' THEN 'inventário'
+                             WHEN 'apply_rule' THEN 'aplicação de regra'
                              ELSE 'exportação' END || ' ' ||
                              CASE status WHEN 'done' THEN 'concluído' WHEN 'failed' THEN 'falhou'
                              WHEN 'running' THEN 'em andamento' WHEN 'queued' THEN 'na fila'
@@ -494,45 +498,79 @@ def create_app(organizer=None, credentials=None, start_worker=True):
 
     @app.get("/api/rules")
     def rules(state: Organizer = Depends(auth)):
-        return state.rows("SELECT * FROM rules ORDER BY pattern LIMIT 500")
+        rules = state.rows("SELECT * FROM rules ORDER BY pattern")
+        return rules + state.rule_suggestions()
 
     @app.post("/api/rules")
     @write_route
-    def change_rule(update: RuleUpdate, state: Organizer = Depends(operational)):
-        operational(state)
+    def change_rule(update: RuleUpdate, state: Organizer = Depends(auth)):
         pattern = update.pattern.strip().casefold()
         if not pattern:
             raise HTTPException(400, "Enter a rule condition")
+        apply_now = update.action == "apply" or (update.action == "enable" and update.apply_now)
+        operational(state)
+        suggestion = next((row for row in state.rule_suggestions() if row["pattern"] == pattern), None) if pattern.startswith("observed:") else None
+        task = None
         with state.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            if state.test_mode(db):
+                raise HTTPException(409, "TESTE ativo. O modo operacional está bloqueado.")
             prior = db.execute("SELECT * FROM rules WHERE pattern=?", (pattern,)).fetchone()
-            if update.action == "save":
+            if update.action == "delete":
+                if not prior and not suggestion:
+                    raise HTTPException(404, "Rule not found")
+                db.execute("INSERT OR IGNORE INTO deleted_rules(pattern) VALUES (?)", (pattern,))
+                db.execute("DELETE FROM rules WHERE pattern=?", (pattern,))
+            elif update.action == "apply":
+                if not prior or not prior["active"]:
+                    raise HTTPException(409, "Activate the rule before applying it")
+            elif update.action == "disable":
+                if not prior:
+                    raise HTTPException(404, "Rule not found")
+                db.execute("UPDATE rules SET active=0,updated=unixepoch() WHERE pattern=?", (pattern,))
+            else:
+                if suggestion and suggestion["ambiguous"]:
+                    raise HTTPException(409, "Conflicting destinations require a manually confirmed rule")
+                if not prior and not suggestion and (update.action != "save" or pattern.startswith(("movie:", "observed:"))):
+                    raise HTTPException(404, "Rule not found")
+                decision = json.loads((prior or suggestion)["decision"]) if prior or suggestion else {}
                 try:
-                    title = safe_component((update.title or "").strip())
+                    decision["title"] = safe_component((update.title if update.title is not None else decision.get("title", "")).strip())
+                    if update.episode is not None:
+                        if not pattern.startswith("movie:"):
+                            raise ValueError("Episode overrides apply to existing film rules")
+                        decision["episode"] = update.episode
+                    if "season" in update.model_fields_set:
+                        if update.season is None:
+                            decision.pop("season", None)
+                        else:
+                            decision["season"] = update.season
+                    if "season_folder" in update.model_fields_set:
+                        folder = (update.season_folder or "").strip()
+                        if folder:
+                            safe_component(folder)
+                            match = SEASON.fullmatch(folder)
+                            if not match or int(match[1]) != decision.get("season"):
+                                raise ValueError("The destination folder must match the destination season")
+                            decision["season_folder"] = folder
+                        else:
+                            decision.pop("season_folder", None)
                 except ValueError as error:
                     raise HTTPException(400, str(error)) from error
-                decision = json.loads(prior["decision"]) if prior else {}
-                if not prior and pattern.startswith("movie:"):
-                    raise HTTPException(409, "Create a film-number rule when approving that film")
-                if update.episode is not None and not pattern.startswith("movie:"):
-                    raise HTTPException(400, "Episode overrides apply to existing film rules")
-                decision["title"] = title
-                if update.episode is not None:
-                    decision["episode"] = update.episode
                 state.save_rule(db, pattern, decision, prior["origin"] if prior else None, prior["priority"] if prior else 10)
-                if prior and not prior["active"]:
-                    db.execute("UPDATE rules SET active=0 WHERE pattern=?", (pattern,))
-            elif not prior:
-                raise HTTPException(404, "Rule not found")
-            elif update.action == "delete":
-                db.execute("DELETE FROM rules WHERE pattern=?", (pattern,))
-            else:
-                db.execute("UPDATE rules SET active=?,updated=unixepoch() WHERE pattern=?", (update.action == "enable", pattern))
+                active = update.action == "enable" or (prior and prior["active"])
+                db.execute("UPDATE rules SET active=? WHERE pattern=?", (bool(active), pattern))
+                db.execute("DELETE FROM deleted_rules WHERE pattern=?", (pattern,))
+            if apply_now:
+                existing = db.execute("""SELECT id FROM tasks WHERE kind='apply_rule' AND rule_pattern=?
+                                         AND status IN ('queued','running')""", (pattern,)).fetchone()
+                task = existing["id"] if existing else db.execute(
+                    "INSERT INTO tasks(kind,rule_pattern) VALUES ('apply_rule',?)", (pattern,)).lastrowid
             db.execute("INSERT INTO history(event,detail) VALUES (?,?)",
                        ("rule_" + update.action, json.dumps({"pattern": pattern}, ensure_ascii=False)))
-        if state.knowledge:
+        if state.knowledge and not state.dry and not apply_now:
             state.enqueue("export")
-        return {"status": update.action}
+        return {"status": update.action, "id": task}
 
     @app.get("/api/rag/status")
     def rag_status(state: Organizer = Depends(auth)):

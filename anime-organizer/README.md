@@ -280,3 +280,18 @@ de filme e ano. A seção sugerida não aprova a cópia.
 Em **Triagem**, a aba **Animes** abre primeiro. As abas **Filmes**,
 **Outros** e **Inclusões e exclusões** têm listas próprias. A aba
 selecionada permanece aberta quando o painel atualiza os dados.
+
+Em **Configuração → Regras e sugestões**, veja regras ensinadas e padrões
+observados, com exemplos e indicação da qualidade da correspondência.
+Regras observadas são agrupadas por título, grupo de lançamento e temporada
+de origem. Sugestões com destinos conflitantes permanecem para revisão.
+É possível editar o nome, a temporada e a pasta de destino, inclusive
+usar **Season 01** para episódios de **S01**. Excluir uma regra registra
+a rejeição no SQLite e impede que ela reapareça automaticamente.
+
+Com TESTE desativado, **Ativar e aplicar agora** enfileira uma tarefa
+para os arquivos pendentes compatíveis com a regra, mesmo quando a
+automação de varredura está desativada. A tarefa verifica a integridade
+da origem, a confirmação de legenda e conflitos de destino, e informa
+o resultado no histórico. Arquivos novos entram nessa seleção depois
+de uma varredura.

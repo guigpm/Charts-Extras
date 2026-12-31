@@ -980,6 +980,41 @@ class OrganizerTest(unittest.TestCase):
         self.assertEqual(blocked, "torrent_incomplete")
         self.assertEqual(actions, [("POST", "/api/v2/auth/login"), ("GET", "/api/v2/torrents/info")])
 
+    def test_observed_rule_can_apply_a_batch_and_stays_deleted(self):
+        example = self.library / "Anime/Season 01/Anime - S01E01.mkv"
+        example.parent.mkdir(parents=True)
+        example.write_bytes(self.original.read_bytes())
+        second = self.source / "Anime S01E02.mkv"
+        second.write_bytes(b"pending episode")
+        unrelated = self.source / "Anime S02E02.mkv"
+        unrelated.write_bytes(b"another season")
+        app = self.organizer(dry=False)
+        app.scan()
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(app, credentials, False)) as client:
+            suggestions = client.get("/api/rules", auth=credentials).json()
+            self.assertEqual(len(suggestions), 1)
+            rule = suggestions[0]
+            self.assertTrue(rule["verified"])
+            self.assertEqual(rule["examples"], ["Anime/Season 01/Anime - S01E01.mkv"])
+            response = client.post("/api/rules", auth=credentials, json={
+                "pattern": rule["pattern"], "action": "enable", "apply_now": True,
+                "season": 1, "season_folder": "Season 01",
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            task = response.json()["id"]
+            app.step()
+            self.assertEqual(app.rows("SELECT status FROM tasks WHERE id=?", (task,)), [{"status": "done"}])
+            self.assertEqual((example.parent / "Anime - S01E02.mkv").read_bytes(), second.read_bytes())
+            self.assertEqual(app.rows("SELECT path FROM files WHERE status='pending'"), [{"path": unrelated.name}])
+            self.assertEqual(app.rows("SELECT applied FROM rules"), [{"applied": 1}])
+            response = client.post("/api/rules", auth=credentials,
+                                   json={"pattern": rule["pattern"], "action": "delete"})
+            self.assertEqual(response.status_code, 200, response.text)
+            app.scan()
+            self.assertEqual(client.get("/api/rules", auth=credentials).json(), [])
+        self.assertEqual(self.organizer(dry=False).rule_suggestions(), [])
+
     def test_rule_disable_prevents_reuse_and_export_hides_inactive_rule(self):
         app = self.organizer(dry=False, auto=True)
         app.scan()

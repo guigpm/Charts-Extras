@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS library_patterns (
   folder TEXT NOT NULL, example TEXT NOT NULL, fingerprint TEXT NOT NULL, verified INTEGER NOT NULL,
   PRIMARY KEY(title_key,release_group,source_season,folder)
 );
+CREATE TABLE IF NOT EXISTS deleted_rules (pattern TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS metadata_lookup_cache (
   provider TEXT NOT NULL, title_key TEXT NOT NULL, media_group TEXT NOT NULL,
@@ -225,7 +226,7 @@ class Organizer:
                 "simulation_results": {"folder_matches": "TEXT NOT NULL DEFAULT '[]'"},
                 "inventory": {"sha256": "TEXT"},
                 "file_analysis": {"saved_ns": "INTEGER NOT NULL DEFAULT 0", "sample_sha256": "TEXT NOT NULL DEFAULT ''", "library_candidate": "TEXT"},
-                "tasks": {"finished": "INTEGER", "resumes": "INTEGER NOT NULL DEFAULT 0"},
+                "tasks": {"finished": "INTEGER", "resumes": "INTEGER NOT NULL DEFAULT 0", "rule_pattern": "TEXT"},
                 "rules": {"active": "INTEGER NOT NULL DEFAULT 1", "origin": "INTEGER", "created": "INTEGER",
                           "applied": "INTEGER NOT NULL DEFAULT 0", "priority": "INTEGER NOT NULL DEFAULT 0"},
             }
@@ -241,6 +242,11 @@ class Organizer:
             db.execute("CREATE INDEX IF NOT EXISTS history_recent_additions ON history(id) WHERE event='organized'")
             db.execute("DELETE FROM metadata_lookup_cache WHERE expires_at<=unixepoch()")
             db.execute("UPDATE rules SET created=updated WHERE created IS NULL")
+            db.execute("""INSERT OR IGNORE INTO deleted_rules(pattern)
+                          SELECT DISTINCT json_extract(detail,'$.pattern') FROM history
+                          WHERE event='rule_delete' AND json_valid(detail)
+                          AND typeof(json_extract(detail,'$.pattern'))='text'
+                          AND NOT EXISTS (SELECT 1 FROM rules WHERE pattern=json_extract(history.detail,'$.pattern'))""")
             db.execute("UPDATE tasks SET status='queued',resumes=resumes+1 WHERE status='running'")
             if self.test_mode(db):
                 db.execute("UPDATE tasks SET dry=1 WHERE kind='scan' AND status='queued'")
@@ -471,6 +477,8 @@ class Organizer:
                     self.scan(task_id=task["id"])
             elif test_at_start:
                 status, detail = "skipped", "test_mode"
+            elif task["kind"] == "apply_rule":
+                detail = self.apply_rule(task["rule_pattern"], task["id"])
             elif task["kind"] == "inventory":
                 self.inventory()
             else:
@@ -1200,6 +1208,13 @@ class Organizer:
             rules = self.rows("SELECT * FROM rules WHERE pattern=? AND active=1", (decision["title"].casefold(),))
             if rules:
                 decision.update(json.loads(rules[0]["decision"]))
+        if not rules and not packed and not manual and decision.get("episode") and not decision.get("kind"):
+            rules = self.rows("SELECT * FROM rules WHERE pattern=? AND active=1",
+                              (self.observed_rule_key(self.observed_criteria(path)),))
+            if rules:
+                decision.update(json.loads(rules[0]["decision"]))
+        if rules:
+            decision = self.resolve_rule_decision(decision)
         classification = "unknown"
         if rules:
             kind = decision.get("kind", "episode")
@@ -1305,15 +1320,99 @@ class Organizer:
                               str(example), fingerprint, int(confirmed), str(example), fingerprint),
                              database=self.analysis_database)
 
+    @staticmethod
+    def observed_criteria(path):
+        _, group, original = triage.media_name(path)
+        return triage.normalized(original.get("title", "")), group, original.get("season", -1)
+
+    @staticmethod
+    def observed_rule_key(criteria):
+        return "observed:" + json.dumps(criteria, ensure_ascii=False, separators=(",", ":"))
+
+    def rule_suggestions(self):
+        with self.db() as db:
+            hidden = {row["pattern"] for row in db.execute("SELECT pattern FROM deleted_rules UNION SELECT pattern FROM rules")}
+        suggestions = []
+        for criteria, matches in self.library_patterns().items():
+            pattern = self.observed_rule_key(criteria)
+            if pattern in hidden:
+                continue
+            ranked = [row for row in matches if row["verified"]] or matches
+            sample = Path(ranked[0]["example"])
+            season = int(triage.SEASON.fullmatch(sample.parts[1])[1])
+            decision = {"title": sample.parts[0], "season": season, "season_folder": sample.parts[1],
+                        "library_example": str(sample)}
+            suggestions.append({"pattern": pattern, "decision": json.dumps(decision), "applied": 0,
+                                "active": False, "suggested": True, "ambiguous": len(ranked) != 1,
+                                "verified": bool(ranked[0]["verified"]), "examples": [row["example"] for row in matches]})
+        return suggestions
+
+    def resolve_rule_decision(self, decision):
+        example = decision.get("library_example")
+        if not example:
+            return decision
+        path = Path(example)
+        if (decision["title"], decision.get("season_folder")) != tuple(path.parts[:2]):
+            return decision
+        rows = self.rows("SELECT id FROM inventory WHERE path=?", (example,))
+        if rows:
+            return {**decision, "library_match": rows[0]["id"]}
+        return decision
+
+    def apply_rule(self, pattern, task_id):
+        rules = self.rows("SELECT decision FROM rules WHERE pattern=? AND active=1", (pattern,))
+        if not rules:
+            raise ValueError("The rule was removed or disabled")
+        saved = self.resolve_rule_decision(json.loads(rules[0]["decision"]))
+        self.progress.phase("matching_rule")
+        candidates = []
+        for row in self.rows("SELECT id,path,source FROM files WHERE status='pending' AND packed IS NULL ORDER BY id"):
+            path = Path(row["path"])
+            _, _, parsed = triage.media_name(path)
+            if pattern.startswith("movie:"):
+                matches = self.movie_rule(path) == pattern
+            elif pattern.startswith("observed:"):
+                matches = (not parsed.get("kind") and parsed.get("episode")
+                           and self.observed_rule_key(self.observed_criteria(path)) == pattern)
+            else:
+                matches = (parsed.get("season") is not None and parsed.get("episode") and not parsed.get("kind")
+                           and parsed.get("title", "").casefold() == pattern)
+            if matches:
+                candidates.append((row, {**parsed, **saved}))
+        self.progress.phase("applying_rule", len(candidates))
+        torrents = self.torrents.fetch() if self.torrents else None
+        organized = conflicts = duplicates = 0
+        for done, (row, decision) in enumerate(candidates, 1):
+            self.progress.update(path=row["path"])
+            try:
+                if self.torrents:
+                    _, blocked = self.torrents.evidence(Path(row["source"]), Path(row["path"]), torrents)
+                    if blocked:
+                        raise ValueError(blocked)
+                status = self.approve(row["id"], decision, task_id=task_id, operation="apply_rule",
+                                      explicit_rule=(pattern, rules[0]["decision"]))
+                organized += status == "organized"
+                duplicates += status == "duplicate"
+            except (OSError, ValueError) as error:
+                conflicts += 1
+                self.audit(row["id"], "conflict", {"message": str(error), "rule": pattern,
+                                                  "source": row["source"], "path": row["path"],
+                                                  "title": decision.get("title")},
+                           task_id=task_id, operation="apply_rule")
+            self.progress.update(done=done)
+        return f"{organized} copiados · {duplicates} duplicados · {conflicts} em revisão"
+
     def library_patterns(self):
         with self.db(self.analysis_database) as db:
+            deleted = {row["pattern"] for row in db.execute("SELECT pattern FROM deleted_rules")}
             rows = db.execute("""SELECT p.title_key,p.release_group,p.source_season,p.folder,p.example,p.verified,i.id
                               FROM library_patterns p JOIN inventory i
                               ON p.example=i.path AND p.fingerprint=i.fingerprint""").fetchall()
         patterns = {}
         for row in rows:
             key = (row["title_key"], row["release_group"], row["source_season"])
-            patterns.setdefault(key, []).append(row)
+            if self.observed_rule_key(key) not in deleted:
+                patterns.setdefault(key, []).append(row)
         return patterns
 
     def apply_library_pattern(self, path, decision, context, patterns):
@@ -1321,8 +1420,7 @@ class Organizer:
             return decision
         if not decision.get("episode") or not decision.get("title") or decision.get("library_match"):
             return decision
-        _, group, original = triage.media_name(path)
-        key = (triage.normalized(original.get("title", "")), group, original.get("season", -1))
+        key = self.observed_criteria(path)
         matches = patterns.get(key, [])
         verified = [row for row in matches if row["verified"]]
         matches = verified or matches
@@ -1374,7 +1472,7 @@ class Organizer:
         special = kind != "episode"
         forced_zero = special and (kind != "movie" or self.movies_in_specials)
         title = self.directory_name(self.library, (), title)
-        season = 0 if forced_zero else decision["season"]
+        season = 0 if forced_zero else decision.get("season")
         episode = decision.get("episode")
         release = decision.get("release_date")
         year = decision.get("year")
@@ -1386,7 +1484,7 @@ class Organizer:
         if not episode and kind == "movie" and forced_zero and self.movie_year_number:
             episode = year
         upper = 9999 if season == 0 else 999
-        if not 0 <= season <= 99 or not episode or not 1 <= episode <= upper:
+        if season is None or not 0 <= season <= 99 or not episode or not 1 <= episode <= upper:
             raise ValueError("Enter a valid season and episode or a release year for a movie")
         match_id = decision.get("library_match")
         example = None
@@ -1400,6 +1498,11 @@ class Organizer:
                 if media.fingerprint(existing) != json.loads(match["fingerprint"]):
                     raise ValueError("The library example changed; refresh the inventory")
         folder = self.specials_dir if season == 0 else f"Season {season:02d}"
+        if season != 0 and decision.get("season_folder"):
+            folder = media.safe_component(decision["season_folder"])
+            folder_season = triage.SEASON.fullmatch(folder)
+            if not folder_season or int(folder_season[1]) != season:
+                raise ValueError("The destination folder must match the destination season")
         folder = self.directory_name(self.library, (title,), folder)
         stem = f"{title} - S{season:02d}E{episode:02d}"
         if example:
@@ -1437,7 +1540,7 @@ class Organizer:
         return {"destination": str(placement.destination), "exists": exists}
 
     @serialized_write
-    def approve(self, identity, decision, *, task_id=None, operation="manual"):
+    def approve(self, identity, decision, *, task_id=None, operation="manual", explicit_rule=None):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             if self.test_mode(db):
@@ -1454,7 +1557,10 @@ class Organizer:
                 raise ValueError("This content is excluded by the current classification policy")
             applied = json.loads(row["context"]).get("rule")
             active = applied and db.execute("SELECT 1 FROM rules WHERE pattern=? AND active=1", (applied,)).fetchone()
-            if (row["classification"] not in triage.ANIME or not active) and not decision.get("confirm_anime") and not manual:
+            if explicit_rule and not db.execute("SELECT 1 FROM rules WHERE pattern=? AND decision=? AND active=1",
+                                                explicit_rule).fetchone():
+                raise ValueError("The rule was changed, removed or disabled")
+            if (row["classification"] not in triage.ANIME or not active) and not decision.get("confirm_anime") and not manual and not explicit_rule:
                 raise ValueError("Confirm that the content is anime before copying")
             if manual:
                 expected = {"anime_episode": "episode", "anime_movie": "movie"}.get(manual)
@@ -1512,10 +1618,10 @@ class Organizer:
                        (status, str(destination), category, identity))
             db.execute("UPDATE downloads SET category=?,reason='approved' WHERE source=? AND path=?",
                        (category, row["source"], row["path"]))
-            rule = json.loads(row["context"]).get("rule")
+            rule = explicit_rule[0] if explicit_rule else json.loads(row["context"]).get("rule")
             detail = {"title": title, "source": row["source"], "path": row["path"],
                       "destination": str(destination), "season": season, "episode": episode, "kind": kind,
-                      "rule": rule if operation == "scan" else None,
+                      "rule": rule if operation in {"scan", "apply_rule"} else None,
                       "library_example": str(example) if example else None}
             db.execute("INSERT INTO history(file,event,detail,task,operation) VALUES (?,?,?,?,?)",
                        (identity, status, json.dumps(detail), task_id, operation))
@@ -1531,10 +1637,14 @@ class Organizer:
             _, _, parsed = triage.media_name(path)
             if decision.get("remember") and not packed and kind == "movie" and self.movie_collision == "remembered":
                 remembered = dict(decision, title=title, episode=episode, allow_unverified=False, remember=False)
-                self.save_rule(db, self.movie_rule(path), remembered, identity, 100)
+                pattern = self.movie_rule(path)
+                if not db.execute("SELECT 1 FROM deleted_rules WHERE pattern=?", (pattern,)).fetchone():
+                    self.save_rule(db, pattern, remembered, identity, 100)
                 db.execute("INSERT INTO history(file,event) VALUES (?,?)", (identity, "learned_movie_slot"))
             elif decision.get("remember") and not special and parsed.get("title"):
-                self.save_rule(db, parsed["title"].casefold(), {"title": title}, identity, 10)
+                pattern = parsed["title"].casefold()
+                if not db.execute("SELECT 1 FROM deleted_rules WHERE pattern=?", (pattern,)).fetchone():
+                    self.save_rule(db, pattern, {"title": title}, identity, 10)
                 db.execute("INSERT INTO history(file,event) VALUES (?,?)", (identity, "learned_rule"))
             if self.knowledge:
                 db.execute("INSERT INTO tasks(kind) SELECT 'export' WHERE NOT EXISTS "
