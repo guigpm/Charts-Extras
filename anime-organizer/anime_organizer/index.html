@@ -663,7 +663,8 @@ async function refresh() {
     const observed = rule.pattern.startsWith('observed:');
     const [sourceTitle, group, sourceSeason] = observed ? JSON.parse(rule.pattern.slice('observed:'.length)) : [];
     const criterion = observed ? [sourceTitle, group, sourceSeason < 0 ? 'Episódios sem temporada no nome' : 'Temporada ' + sourceSeason].filter(Boolean).join(' · ') : rule.pattern;
-    const type = decision.learned_from === 'anidb' ? 'Aprendida via AniDB' :
+    const type = decision.learned_from === 'identity' ? 'Identidade e aliases verificados' :
+      decision.learned_from === 'anidb' ? 'Aprendida via AniDB' :
       decision.learned_from === 'anilist' ? 'Aprendida via AniList' :
       decision.learned_from === 'sha256' ? 'Aprendida automaticamente por SHA-256' :
       decision.learned_from === 'inventory' ? 'Aprendida automaticamente pelo inventário' :

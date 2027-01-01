@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import httpx
 from fastapi.testclient import TestClient
-from anime_organizer import media, triage
+from anime_organizer import identity, media, triage
 from anime_organizer.metadata import MetadataSources
 from anime_organizer.app import create_app
 from anime_organizer.organizer import Organizer
@@ -1079,6 +1079,64 @@ class OrganizerTest(unittest.TestCase):
         app.scan()
         self.assertFalse((existing / "Anime - S01E02.mkv").exists())
         self.assertEqual(app.rows("SELECT pattern FROM rules"), [])
+
+    def test_identity_agent_supports_romaji_names_and_ranks_new_releases(self):
+        self.original.unlink()
+        self.assertEqual(identity.folder_name("Re:Zero kara Hajimeru Isekai Seikatsu", "Re:Zero", ["Re:Zero"]),
+                         "ReZero kara Hajimeru Isekai Seikatsu")
+        self.assertEqual(identity.folder_name("Gochuumon wa Usagi Desu ka?", "Gochiusa", ["Gochiusa"]),
+                         "Gochuumon wa Usagi Desu ka - Gochiusa")
+        self.assertEqual(identity.folder_name("Gochuumon wa Usagi Desu ka?", "Gochuumon wa Usagi Desu ka?",
+                                              ["Gochiusa"]), "Gochuumon wa Usagi Desu ka - Gochiusa")
+        catalog = dict(id="291", title="Gochuumon wa Usagi Desu ka?", anime=True, format="TV",
+                       provider="anilist", aliases=["Gochiusa"], episodes=12)
+        app = self.organizer(dry=False, auto=True)
+        app.metadata = MetadataSources()
+        app.metadata.find = lambda *args, **kwargs: {"matches": [catalog], "attempts": []}
+
+        def agent(request):
+            body = json.loads(request.content)
+            titles = json.loads(body["messages"][-1]["content"])
+            self.assertNotIn(str(self.source), json.dumps(titles))
+            result = {"result": "existing", "index": 0} if titles["library_candidates"] else {"result": "new"}
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)}}]})
+
+        app.identity_agent = identity.Agent("http://test/v1", "test", transport=httpx.MockTransport(agent))
+        with app.db() as db:
+            db.execute("INSERT INTO settings VALUES ('metadata_priority',?)", (json.dumps({"series": ["anilist"], "movies": []}),))
+        best = self.source / "[Multi] Gochiusa S01E01.mkv"
+        worse = self.source / "[Low] Gochiusa S01E01.mkv"
+        no_subtitles = self.source / "[UHD] Gochiusa S01E01.mkv"
+        best.write_bytes(b"confirmed HD")
+        worse.write_bytes(b"confirmed SD")
+        no_subtitles.write_bytes(b"unconfirmed 4K")
+
+        def probe(file, sidecars, **kwargs):
+            payload = file.read()
+            confirmed = payload.startswith(b"confirmed")
+            pixels = {b"confirmed HD": 2073600, b"confirmed SD": 409920, b"unconfirmed 4K": 8294400}[payload]
+            return [{"type": "internal", "confirmed": confirmed}, {"type": "media", "confirmed": False, "video_details": [{"pixels": pixels}]}]
+
+        with patch.object(media, "inspect", side_effect=probe):
+            app.scan()
+        target = self.library / "Gochuumon wa Usagi Desu ka - Gochiusa/Season 01"
+        self.assertEqual([file.read_bytes() for file in target.iterdir()], [best.read_bytes()])
+        later = self.source / "[Multi] Gochiusa S01E02.mkv"
+        later.write_bytes(b"episode two")
+        app.scan()
+        self.assertEqual(len(list(target.iterdir())), 2)
+        alternate = self.source / "[Other] Gochiusa S01E02.mkv"
+        alternate.write_bytes(b"other episode two")
+        app.scan()
+        self.assertEqual(len(list(target.iterdir())), 2)
+        self.assertTrue(app.rows("SELECT id FROM files WHERE status='pending' AND path=?", (alternate.name,)))
+
+    def test_identity_rank_prefers_video_before_audio_and_extra_dubs_on_ties(self):
+        def rank(pixels, languages):
+            return identity.release_rank([{"type": "media", "video_details": [{"pixels": pixels}],
+                                           "audio": [{"language": tag} for tag in languages]}], 100)
+        self.assertGreater(rank(2073600, ["jpn"]), rank(921600, ["jpn", "por", "eng"]))
+        self.assertGreater(rank(2073600, ["jpn", "por", "eng"]), rank(2073600, ["jpn", "eng"]))
 
     def test_new_arc_uses_anilist_prequel_for_new_season(self):
         existing = self.library / "Anime/S01"

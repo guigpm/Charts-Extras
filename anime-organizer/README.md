@@ -331,3 +331,18 @@ mesma temporada. O worker só publica após testar os codecs, os arquivos
 e a integridade da cópia. Conserva o caminho do episódio e um backup
 oculto do original na pasta. O espaço ocupado pelo backup só volta
 quando o administrador o remover. O modo TESTE bloqueia a substituição.
+
+A automação consulta o AniList para confirmar identidade e aliases antes
+de criar pastas de animes novos. Com um endpoint em `AI_BASE_URL`, um
+alias em `AI_MODEL` e a credencial opcional em `AI_API_KEY`, o agente
+valida a correspondência usando títulos, metadados e candidatos do
+inventário. Respostas vagas e divergências ficam para revisão. Pastas
+novas usam o Romaji. Uma abreviação que só encurta o título não é
+repetida. Um apelido distinto e confirmado pode ser anexado.
+
+Para um episódio sem destino ocupado, o app só considera fontes com
+legenda em português confirmada. Compara resolução, HDR e taxa de bits
+quando disponíveis, depois áudio japonês e faixas adicionais em
+português e inglês. Empates usam o tamanho e uma ordenação estável.
+Uma colisão com episódio já presente fica para revisão. As
+substituições HEVC continuam manuais.

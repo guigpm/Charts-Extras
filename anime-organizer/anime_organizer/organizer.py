@@ -18,7 +18,7 @@ import subprocess
 import time
 from threading import Lock, local
 
-from . import archive, media, triage, replacements
+from . import archive, identity, media, triage, replacements
 
 
 DEFAULT_SCAN_WORKERS = 2
@@ -188,6 +188,9 @@ class Organizer:
         self.simulation = False
         self.confirm_test_matches = False
         self.metadata = None
+        self.identity_agent = None
+        self.scan_collisions = set()
+        self.occupied_slots = {}
         self.folder_cache = {}
         self.folder_lock = Lock()
         self.folder_names = ()
@@ -712,6 +715,17 @@ class Organizer:
         files = self.enumerate_files(self.sources, "count_sources",
                                      ignored_dirs={name.casefold() for name in self.ignored_directories()},
                                      ignored_paths=ignored_paths)
+        self.scan_collisions = set()
+        self.occupied_slots = {}
+        if self.automatic and not dry:
+            self.occupied_slots = replacements.inventory_slots(self)
+            seen = set()
+            for _, path in files:
+                key = self.release_slot(path)
+                if key in seen:
+                    self.scan_collisions.add(key)
+                elif key[0] and key[2]:
+                    seen.add(key)
         checkpoints = {}
         reused = 0
         total = len(files)
@@ -1264,6 +1278,10 @@ class Organizer:
                   json.dumps(context), json.dumps({**packed, "member": str(path)}) if packed else None)).fetchone()
         if row and decision and self.automatic and rules and not dry and not packed and not manual and any(item["confirmed"] for item in evidence):
             try:
+                if self.release_slot(path) in self.scan_collisions:
+                    return
+                if self.automatic_collision(decision):
+                    raise ValueError("Há mais de uma versão ou o episódio já ocupa um destino: revisão necessária.")
                 self.approve(row["id"], decision, task_id=task_id, operation="scan")
             except (OSError, ValueError) as error:
                 self.audit(row["id"], "conflict", {"message": str(error), "title": decision.get("title"),
@@ -1329,6 +1347,18 @@ class Organizer:
                              database=self.analysis_database)
 
     @staticmethod
+    def release_slot(path):
+        _, _, parsed = triage.media_name(path)
+        return triage.normalized(parsed.get("title", "")), parsed.get("season"), parsed.get("episode")
+
+    def automatic_collision(self, decision):
+        if decision.get("kind", "episode") != "episode":
+            return False
+        title = triage.normalized(decision.get("title", ""))
+        slot = (title, decision.get("season"), decision.get("episode"))
+        return slot in self.occupied_slots
+
+    @staticmethod
     def observed_criteria(path):
         _, group, original = triage.media_name(path)
         return triage.normalized(original.get("title", "")), group, original.get("season", -1)
@@ -1368,7 +1398,7 @@ class Organizer:
         return decision
 
     def pending_rule_files(self):
-        return self.rows("""SELECT f.id,f.path,f.source,f.context,d.reason FROM files f
+        return self.rows("""SELECT f.id,f.path,f.source,f.context,f.evidence,f.bytes,d.reason FROM files f
                             LEFT JOIN downloads d ON d.source=f.source AND d.path=f.path
                             WHERE f.status='pending' AND f.packed IS NULL ORDER BY f.id""")
 
@@ -1499,7 +1529,7 @@ class Organizer:
                     metadata_rules[lookup] = self.metadata.season_destination(query, priority, anchors, cache=self)
                 match = metadata_rules.get(lookup)
                 if match:
-                    folder, season, provider, identity, count = match
+                    folder, season, provider, metadata_id, count = match
                     if 1 < season <= 99 and (absolute or criteria[2] == season) and (not count or parsed["episode"] <= count):
                         season_folders = [path for path in occupied if path.parts[0] == folder
                                           and int(triage.SEASON.fullmatch(path.parts[1])[1]) == season]
@@ -1507,7 +1537,7 @@ class Organizer:
                             destination = season_folders[0] if season_folders else Path(folder, f"Season {season:02d}")
                             candidates[pattern] = {"title": folder, "season": season, "season_folder": destination.name,
                                                    "library_example": None, "learned_from": provider,
-                                                   "metadata_id": identity, "episode_limit": count}
+                                                   "metadata_id": metadata_id, "episode_limit": count}
             if not evidence or (absolute and pattern not in candidates) or (not absolute and criteria in observed):
                 learned = candidates.get(pattern)
                 if learned and learned.get("learned_from") in {"anidb", "anilist"}:
@@ -1539,6 +1569,16 @@ class Organizer:
                 if not needs_unique or row["id"] in allowed:
                     eligible.append(row)
             self.apply_rule_set(activated, eligible, task_id, torrents, automatic=True)
+        new_rules, selected = identity.learn(self, pending, candidates, occupied)
+        if selected:
+            self.apply_rule_set(new_rules, [row for row in pending if row["id"] in selected],
+                                task_id, torrents, automatic=True)
+        multi_release = [row for row in pending if self.release_slot(Path(row["path"])) in self.scan_collisions
+                         and json.loads(row["context"]).get("rule")]
+        if multi_release:
+            confirmed = {row["pattern"]: row["decision"] for row in self.rows(
+                "SELECT pattern,decision FROM rules WHERE active=1")}
+            self.apply_rule_set(confirmed, multi_release, task_id, torrents, automatic=True, confirmed_only=True)
 
     def apply_rule(self, pattern, task_id):
         rules = self.rows("SELECT decision FROM rules WHERE pattern=? AND active=1", (pattern,))
@@ -1549,22 +1589,39 @@ class Organizer:
         torrents = self.torrents.fetch() if self.torrents else None
         return self.apply_rule_set({pattern: rules[0]["decision"]}, pending, task_id, torrents)
 
-    def apply_rule_set(self, rules, pending, task_id, torrents, *, automatic=False):
+    def apply_rule_set(self, rules, pending, task_id, torrents, *, automatic=False, confirmed_only=False):
         decisions = {pattern: self.resolve_rule_decision(json.loads(saved)) for pattern, saved in rules.items()}
         candidates = []
         for row in pending:
-            if automatic and json.loads(row["context"]).get("rule"):
+            confirmed = json.loads(row["context"]).get("rule")
+            if automatic and bool(confirmed) != confirmed_only:
                 continue
             path = Path(row["path"])
             _, _, parsed = triage.media_name(path)
-            keys = [self.movie_rule(path)]
-            if parsed.get("episode") and not parsed.get("kind"):
+            keys = [confirmed] if confirmed_only else [self.movie_rule(path)]
+            if not confirmed_only and parsed.get("episode") and not parsed.get("kind"):
                 keys.append(self.observed_rule_key(self.observed_criteria(path)))
                 if parsed.get("season") is not None:
                     keys.append(parsed.get("title", "").casefold())
             pattern = next((key for key in keys if key in decisions), None)
             if pattern is not None:
-                candidates.append((row, {**parsed, **decisions[pattern]}, pattern))
+                decision = {**parsed, **decisions[pattern]}
+                if automatic and self.automatic_collision(decision):
+                    continue
+                candidates.append((row, decision, pattern))
+        if automatic:
+            slots = {}
+            for row, decision, pattern in candidates:
+                key = (triage.normalized(decision["title"]), decision.get("season"), decision.get("episode"))
+                slots.setdefault(key, []).append((row, decision, pattern))
+            winners = []
+            for slot in slots.values():
+                if len(slot) == 1:
+                    winners.extend(slot)
+                else:
+                    winner = identity.choose_release(self, [row for row, _, _ in slot])
+                    winners.extend(candidate for candidate in slot if candidate[0]["id"] == winner)
+            candidates = winners
         self.progress.phase("applying_rule", len(candidates))
         organized = conflicts = duplicates = 0
         for done, (row, decision, pattern) in enumerate(candidates, 1):

@@ -174,6 +174,13 @@ def burned_subtitles(media, duration, frames, minimum, confidence):
     return {"type": "burned", "confirmed": len(matches) >= 2 and len(positions) >= 2, "samples": len(matches)}
 
 
+def video_details(streams):
+    return [{"pixels": int(stream.get("width") or 0) * int(stream.get("height") or 0),
+             "hdr": stream.get("color_transfer") in {"smpte2084", "arib-std-b67"},
+             "bitrate": int(stream["bit_rate"]) if str(stream.get("bit_rate", "")).isdigit() else 0}
+            for stream in streams if stream.get("codec_type") == "video"]
+
+
 def inspect(media, sidecars, *, ocr_frames=0, ocr_minimum=24, ocr_confidence=65):
     probe = command("ffprobe", ["-v", "error", "-show_streams", "-show_format", "-of", "json", "@MEDIA@"], media)
     metadata = json.loads(probe.stdout)
@@ -208,6 +215,7 @@ def inspect(media, sidecars, *, ocr_frames=0, ocr_minimum=24, ocr_confidence=65)
             evidence.append({"type": "external", "name": name, "confirmed": False})
     evidence.append({"type": "media", "confirmed": False, "duration": metadata.get("format", {}).get("duration"),
                      "video": [stream.get("codec_name") for stream in streams if stream.get("codec_type") == "video"],
+                     "video_details": video_details(streams),
                      "audio": [{"codec": stream.get("codec_name"), "language": stream.get("tags", {}).get("language")}
                                for stream in streams if stream.get("codec_type") == "audio"]})
     if ocr_frames and not any(item["confirmed"] for item in evidence):

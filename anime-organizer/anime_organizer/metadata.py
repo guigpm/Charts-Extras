@@ -114,7 +114,7 @@ class MetadataSources:
                 continue
             found.append({"id": str(item["id"]), "title": titles[0], "format": item["format"],
                           "aliases": aliases, "year": item.get("seasonYear"), "anime": True,
-                          "episodes": item.get("episodes"),
+                          "episodes": item.get("episodes"), "romaji": item["title"].get("romaji"),
                           "prequels": [[*edge["node"]["title"].values(), *(edge["node"].get("synonyms") or [])]
                                        for edge in (item.get("relations") or {}).get("edges", [])
                                        if edge["relationType"] == "PREQUEL" and edge["node"]["type"] == "ANIME"

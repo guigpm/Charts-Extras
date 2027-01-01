@@ -20,7 +20,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
-from . import replacements
+from . import identity, replacements
 from .organizer import MAX_SCAN_WORKERS, Organizer, sqlite_busy
 from .media import safe_component
 from .torrents import TorrentInventory
@@ -151,6 +151,7 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         app.state.organizer = state
         app.state.metadata = state.metadata or MetadataSources(os.getenv("TMDB_TOKEN", ""))
         state.metadata = app.state.metadata
+        state.identity_agent = state.identity_agent or identity.Agent.configured()
         interval = int(os.getenv("SCAN_INTERVAL", "0"))
         export_interval = int(os.getenv("EXPORT_INTERVAL", "300"))
         stop = Event()
