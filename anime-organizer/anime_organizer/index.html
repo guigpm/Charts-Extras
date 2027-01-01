@@ -39,12 +39,17 @@
           <button class="btn btn-outline-secondary" type="button" id="refresh">Atualizar</button>
         </div>
         <section class="panel job-panel" aria-labelledby="current-job">
-          <div class="d-flex align-items-start justify-content-between gap-2">
-            <div><h2 id="current-job">Tarefa atual</h2><p id="job-phase" class="text-body-secondary">Consultando tarefas…</p></div>
-            <strong id="job-percent">—</strong>
+          <h2 id="current-job">Tarefa atual</h2>
+          <div class="job-details">
+            <p id="job-identity">Consultando tarefas…</p>
+            <p id="job-phase" class="text-body-secondary" hidden></p>
+            <p id="job-workers" class="text-body-secondary" hidden></p>
           </div>
-          <div id="job-progress" class="progress mb-3" role="progressbar" aria-label="Progresso da etapa" aria-valuemin="0" aria-valuemax="100">
-            <div id="job-bar" class="progress-bar" style="width:0%"></div>
+          <div class="job-progress-row">
+            <div id="job-progress" class="progress" role="progressbar" aria-label="Progresso da etapa" aria-valuemin="0" aria-valuemax="100">
+              <div id="job-bar" class="progress-bar" style="width:0%"></div>
+            </div>
+            <strong id="job-percent">—</strong>
           </div>
           <p id="job-path"></p>
           <div class="metrics">
@@ -893,12 +898,19 @@ async function refreshProgress() {
     const percent = task?.percent;
     const bar = byId('job-bar');
     const progress = byId('job-progress');
-    byId('job-phase').textContent = task ? '#' + task.id + ' · ' +
-      (task.dry ? 'Teste' : jobKinds[task.kind] || task.kind) + ' · ' +
-      (running ? phases[task.phase] || task.phase : jobStates[task.status] || task.status) : 'Nenhuma tarefa em execução';
+    byId('job-identity').textContent = task
+      ? '#' + task.id + ' · ' + (task.dry ? 'Teste' : jobKinds[task.kind] || task.kind)
+      : 'Nenhuma tarefa em execução';
+    const phase = byId('job-phase');
+    phase.textContent = task ? (running ? phases[task.phase] || task.phase : jobStates[task.status] || task.status) : '';
+    phase.hidden = !phase.textContent;
+    const workers = byId('job-workers');
+    workers.textContent = running ? [
+      task.workers ? task.workers + (task.workers === 1 ? ' thread' : ' threads') : '',
+      task.resumes ? 'Retomada' : ''
+    ].filter(Boolean).join(' · ') : '';
+    workers.hidden = !workers.textContent;
     byId('job-path').textContent = task?.path === '.' ? 'Diretório principal' : task?.path || '';
-    if (running && task?.workers) byId('job-phase').textContent += ' · ' + task.workers + (task.workers === 1 ? ' thread' : ' threads');
-    if (task?.resumes && running) byId('job-phase').textContent += ' · Retomada';
     byId('job-percent').textContent = percent == null ? '—' : percent + '%';
     byId('job-count').textContent = task?.total == null ? '—' : task.done + ' / ' + task.total + (task.reused ? ' · ' + task.reused + ' retomados' : '');
     byId('job-elapsed').textContent = duration(task?.elapsed_seconds);
@@ -914,7 +926,9 @@ async function refreshProgress() {
       await refreshQueue();
     }
   } catch(error) {
-    byId('job-phase').textContent = 'Não foi possível consultar o progresso.';
+    const phase = byId('job-phase');
+    phase.textContent = 'Não foi possível consultar o progresso.';
+    phase.hidden = false;
   } finally {
     setTimeout(refreshProgress, 1500);
   }
