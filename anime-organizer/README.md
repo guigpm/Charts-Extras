@@ -319,3 +319,15 @@ manualmente. Para nomes sem marcador de temporada, procura pelo menos dois
 episódios do mesmo título e grupo com o mesmo padrão em uma única pasta.
 Quando houver variantes, copia apenas se houver uma versão compatível
 com o padrão já usado. Conflitos continuam na Triagem.
+
+Com a automação habilitada, o app procura continuidades de títulos que já
+existem na biblioteca. O AniDB pode fornecer aliases com temporada
+explícita, e o AniList fornece a relação de prequela. A temporada de
+origem da relação é ancorada no inventário local. A identificação depende
+de uma correspondência inequívoca entre a fonte e a biblioteca.
+
+Em **Substituições**, selecione manualmente versões HEVC menores da
+mesma temporada. O worker só publica após testar os codecs, os arquivos
+e a integridade da cópia. Conserva o caminho do episódio e um backup
+oculto do original na pasta. O espaço ocupado pelo backup só volta
+quando o administrador o remover. O modo TESTE bloqueia a substituição.

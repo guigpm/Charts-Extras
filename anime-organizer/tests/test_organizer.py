@@ -1080,6 +1080,66 @@ class OrganizerTest(unittest.TestCase):
         self.assertFalse((existing / "Anime - S01E02.mkv").exists())
         self.assertEqual(app.rows("SELECT pattern FROM rules"), [])
 
+    def test_new_arc_uses_anilist_prequel_for_new_season(self):
+        existing = self.library / "Anime/S01"
+        existing.mkdir(parents=True)
+        existing.joinpath("Anime - S01E01.mkv").write_bytes(b"original season")
+        self.original.unlink()
+        continuation = self.source / "[Group] Anime New Arc - 01 [1080p].mkv"
+        continuation.write_bytes(b"new season episode")
+
+        def provider(request):
+            item = {"id": 222, "format": "TV", "episodes": 12, "title": {"romaji": "Anime New Arc"},
+                    "relations": {"edges": [{"relationType": "PREQUEL",
+                                             "node": {"type": "ANIME", "format": "TV", "title": {"romaji": "Anime"}}}]}}
+            return httpx.Response(200, json={"data": {"Page": {"media": [item]}}})
+
+        app = self.organizer(dry=False, auto=True)
+        app.metadata = MetadataSources(transport=httpx.MockTransport(provider))
+        with app.db() as db:
+            db.execute("INSERT INTO settings VALUES ('metadata_priority',?)", (json.dumps({"series": ["anilist"], "movies": []}),))
+        app.scan()
+        result = self.library / "Anime/Season 02/Anime - S02E01.mkv"
+        self.assertEqual(result.read_bytes(), continuation.read_bytes())
+        saved = app.rows("SELECT decision FROM rules")[0]["decision"]
+        self.assertEqual(json.loads(saved)["learned_from"], "anilist")
+
+    def test_anidb_numbered_alias_can_anchor_new_season(self):
+        dump = b'<animetitles><anime aid="7"><title>Anime New Arc</title><title>Anime 2nd Season</title></anime></animetitles>'
+        sources = MetadataSources(transport=httpx.MockTransport(lambda request: httpx.Response(200, content=dump)))
+        result = sources.season_destination("Anime New Arc", ["anidb"], {"anime": {("Anime", 1)}})
+        self.assertEqual(result, ("Anime", 2, "anidb", "7", None))
+
+    def test_hevc_replacement_requires_manual_request_and_preserves_original(self):
+        destination = self.library / "Anime/Season 01/Anime - S01E01.mkv"
+        destination.parent.mkdir(parents=True)
+        original = b"original video" * 30
+        destination.write_bytes(original)
+        self.original.unlink()
+        version = self.source / "Anime S01E01 [HEVC].mkv"
+        version.write_bytes(b"smaller video")
+        state = self.organizer(dry=False)
+        state.scan()
+        self.assertEqual(destination.read_bytes(), original)
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(state, credentials, False)) as client:
+            listed = client.get("/api/replacements", auth=credentials)
+            self.assertEqual(listed.status_code, 200, listed.text)
+            row = listed.json()["items"][0]
+            selected = {key: row[key] for key in ("id", "destination", "source_stamp", "target_stamp")}
+            state.set_test_mode(True)
+            self.assertEqual(client.post("/api/replacements", auth=credentials, json={"items": [selected]}).status_code, 409)
+            state.set_test_mode(False)
+            queued = client.post("/api/replacements", auth=credentials, json={"items": [selected]})
+            self.assertEqual(queued.status_code, 202, queued.text)
+            self.assertEqual(destination.read_bytes(), original)
+            with patch("anime_organizer.replacements.video_codec", side_effect=["hevc", "h264"]):
+                state.step()
+            self.assertEqual(destination.read_bytes(), version.read_bytes())
+            self.assertEqual([file.read_bytes() for file in destination.parent.glob(".anime-backup-*")], [original])
+            logs = client.get("/api/logs", params={"status": "replaced"}, auth=credentials).json()
+            self.assertEqual(logs[0]["destination"], "Anime/Season 01/Anime - S01E01.mkv")
+
     def test_absolute_release_learns_season_from_manually_organized_files(self):
         destination = self.library / "Tougen Anki/S02 - CR"
         destination.mkdir(parents=True)

@@ -71,7 +71,7 @@ def sample_checksum(handle, size):
     return digest.hexdigest()
 
 
-def publish(root, parts, writer, replace=False):
+def publish(root, parts, writer, replace=False, before_replace=None):
     with directory(root, parts[:-1], create=True) as fd:
         name = safe_component(parts[-1])
         temp = ".anime-" + uuid4().hex
@@ -81,6 +81,8 @@ def publish(root, parts, writer, replace=False):
                 handle.flush()
                 os.fsync(handle.fileno())
             if replace:
+                if before_replace:
+                    before_replace()
                 os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
             elif LIBC.renameat2(fd, os.fsencode(temp), fd, os.fsencode(name), 1):
                 error = ctypes.get_errno()
@@ -93,7 +95,7 @@ def publish(root, parts, writer, replace=False):
                 pass
 
 
-def copy(root, parts, source, expected, verify=True, replace=False):
+def copy(root, parts, source, expected, verify=True, replace=False, before_replace=None):
     digest = hashlib.sha256()
 
     def write(target):
@@ -110,7 +112,7 @@ def copy(root, parts, source, expected, verify=True, replace=False):
             with open(f"/proc/self/fd/{target.fileno()}", "rb") as check:
                 if checksum(check) != digest.hexdigest():
                     raise ValueError("Copied data failed checksum validation")
-    publish(root, parts, write, replace)
+    publish(root, parts, write, replace, before_replace)
     return digest.hexdigest()
 
 
@@ -205,6 +207,7 @@ def inspect(media, sidecars, *, ocr_frames=0, ocr_minimum=24, ocr_confidence=65)
         except (OSError, ValueError):
             evidence.append({"type": "external", "name": name, "confirmed": False})
     evidence.append({"type": "media", "confirmed": False, "duration": metadata.get("format", {}).get("duration"),
+                     "video": [stream.get("codec_name") for stream in streams if stream.get("codec_type") == "video"],
                      "audio": [{"codec": stream.get("codec_name"), "language": stream.get("tags", {}).get("language")}
                                for stream in streams if stream.get("codec_type") == "audio"]})
     if ocr_frames and not any(item["confirmed"] for item in evidence):

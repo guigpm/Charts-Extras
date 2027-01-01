@@ -1,6 +1,7 @@
 """Opt-in metadata lookups. Results are evidence for human review."""
 from collections import defaultdict
 import gzip
+import re
 from io import BytesIO
 from threading import Lock
 from time import monotonic
@@ -19,7 +20,8 @@ ANILIST_QUERY = """
 query ($search: String!) {
   Page(perPage: 12) {
     media(search: $search, type: ANIME, isAdult: false) {
-      id format seasonYear title { romaji english native } synonyms
+      id format seasonYear episodes title { romaji english native } synonyms
+      relations { edges { relationType node { type format title { romaji english native } synonyms } } }
     }
   }
 }
@@ -111,7 +113,12 @@ class MetadataSources:
             if group == "series" and item["format"] == "MOVIE":
                 continue
             found.append({"id": str(item["id"]), "title": titles[0], "format": item["format"],
-                          "aliases": aliases, "year": item.get("seasonYear"), "anime": True})
+                          "aliases": aliases, "year": item.get("seasonYear"), "anime": True,
+                          "episodes": item.get("episodes"),
+                          "prequels": [[*edge["node"]["title"].values(), *(edge["node"].get("synonyms") or [])]
+                                       for edge in (item.get("relations") or {}).get("edges", [])
+                                       if edge["relationType"] == "PREQUEL" and edge["node"]["type"] == "ANIME"
+                                       and edge["node"]["format"] in {"TV", "TV_SHORT"}]})
         return found
 
     def tmdb(self, client, title, group):
@@ -135,6 +142,32 @@ class MetadataSources:
                           "year": int(year) if year.isdecimal() else None, "anime": None})
         return found
 
+    def season_destination(self, title, priority, anchors, *, cache=None):
+        report = self.find(title, "series", [name for name in priority if name in {"anidb", "anilist"}],
+                           cache=cache)
+        for provider in priority:
+            matches = [item for item in report["matches"] if item["provider"] == provider]
+            if len(matches) != 1:
+                continue
+            match = matches[0]
+            choices = set()
+            if provider == "anilist" and match["format"] in {"TV", "TV_SHORT"}:
+                for aliases in match.get("prequels", []):
+                    for alias in aliases:
+                        if isinstance(alias, str):
+                            choices.update((folder, season + 1) for folder, season in anchors.get(normalized(alias), ()))
+            if provider == "anidb":
+                for alias in match["aliases"]:
+                    explicit = re.fullmatch(r"(.+?) (?:season (\d+)|(\d+)(?:st|nd|rd|th) season)", normalized(alias))
+                    if explicit:
+                        season = int(explicit[2] or explicit[3])
+                        choices.update((folder, season) for folder, previous in anchors.get(explicit[1], ())
+                                       if previous == season - 1)
+            if len(choices) == 1:
+                folder, season = choices.pop()
+                return folder, season, provider, match["id"], match.get("episodes")
+        return None
+
     def find(self, title, group, priority, *, cache=None):
         matches = []
         attempts = []
@@ -146,11 +179,12 @@ class MetadataSources:
                 try:
                     if provider == "tmdb" and not self.tmdb_token:
                         raise ValueError("Missing TMDB token")
-                    candidates = cache.cached_metadata(provider, key, group) if cache else None
+                    cache_group = group + "-relations-v1" if provider == "anilist" else group
+                    candidates = cache.cached_metadata(provider, key, cache_group) if cache else None
                     if candidates is None:
                         candidates = getattr(self, provider)(client, title, group)
                         if cache:
-                            cache.cache_metadata(provider, key, group, candidates)
+                            cache.cache_metadata(provider, key, cache_group, candidates)
                 except (httpx.HTTPError, ValueError, KeyError, TypeError, OSError, EOFError, ET.ParseError):
                     attempts.append({"provider": provider, "status": "unavailable"})
                     continue

@@ -20,6 +20,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
+from . import replacements
 from .organizer import MAX_SCAN_WORKERS, Organizer, sqlite_busy
 from .media import safe_component
 from .torrents import TorrentInventory
@@ -89,6 +90,17 @@ class MetadataLookup(BaseModel):
     path: str = Field(max_length=4096)
     group: Literal["series", "movies"]
     title: str | None = Field(default=None, max_length=180)
+
+
+class ReplacementSelection(BaseModel):
+    id: int = Field(ge=1)
+    destination: str = Field(max_length=4096)
+    source_stamp: list[int] = Field(min_length=4, max_length=4)
+    target_stamp: list[int] = Field(min_length=4, max_length=4)
+
+
+class ReplacementRequest(BaseModel):
+    items: list[ReplacementSelection] = Field(min_length=1, max_length=50)
 
 
 class RuleUpdate(BaseModel):
@@ -315,7 +327,7 @@ def create_app(organizer=None, credentials=None, start_worker=True):
                              ELSE finished END - started AS elapsed_seconds
                              FROM tasks WHERE instr(lower('#' || id || ' ' || kind || ' ' || status || ' ' ||
                              CASE kind WHEN 'scan' THEN 'varredura' WHEN 'inventory' THEN 'inventário'
-                             WHEN 'apply_rule' THEN 'aplicação de regra'
+                             WHEN 'apply_rule' THEN 'aplicação de regra' WHEN 'replace_hevc' THEN 'substituição hevc'
                              ELSE 'exportação' END || ' ' ||
                              CASE status WHEN 'done' THEN 'concluído' WHEN 'failed' THEN 'falhou'
                              WHEN 'running' THEN 'em andamento' WHEN 'queued' THEN 'na fila'
@@ -464,6 +476,35 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         last_page = max(0, len(found) - 1) // 50 * 50
         start = min(max(0, offset), last_page)
         return {"items": found[start:start + 50], "total": len(found), "offset": start}
+
+    @app.get("/api/replacements")
+    def list_replacements(q: str = "", offset: int = 0, state: Organizer = Depends(auth)):
+        rows, total = replacements.candidates(state, q, max(0, offset))
+        return {"items": [{key: value for key, value in row.items() if key not in {"source", "path"}}
+                          for row in rows], "total": total}
+
+    @app.post("/api/replacements", status_code=202)
+    @write_route
+    def queue_replacements(request: ReplacementRequest, state: Organizer = Depends(operational)):
+        with state.db() as db:
+            if state.test_mode(db):
+                raise HTTPException(409, "Desative TESTE para substituir arquivos.")
+        rows, _ = replacements.candidates(state, ids={item.id for item in request.items})
+        indexed = {item["id"]: item for item in rows}
+        selected = []
+        for item in request.items:
+            row = indexed.get(item.id)
+            if not row or any(row[key] != value for key, value in item.model_dump().items()):
+                raise HTTPException(409, "Uma seleção mudou. Atualize as sugestões.")
+            selected.append(row)
+        if len({item["destination"] for item in selected}) != len(selected):
+            raise HTTPException(409, "Selecione uma única versão por episódio.")
+        if len({(item["series"], item["season"]) for item in selected}) != 1:
+            raise HTTPException(400, "Selecione episódios da mesma temporada.")
+        with state.db() as db:
+            task = db.execute("INSERT INTO tasks(kind,payload) VALUES ('replace_hevc',?)",
+                              (json.dumps(selected),)).lastrowid
+        return {"id": task}
 
     @app.get("/api/metadata/settings")
     def get_metadata_settings(request: Request, state: Organizer = Depends(auth)):

@@ -18,7 +18,7 @@ import subprocess
 import time
 from threading import Lock, local
 
-from . import archive, media, triage
+from . import archive, media, triage, replacements
 
 
 DEFAULT_SCAN_WORKERS = 2
@@ -226,7 +226,7 @@ class Organizer:
                 "simulation_results": {"folder_matches": "TEXT NOT NULL DEFAULT '[]'"},
                 "inventory": {"sha256": "TEXT"},
                 "file_analysis": {"saved_ns": "INTEGER NOT NULL DEFAULT 0", "sample_sha256": "TEXT NOT NULL DEFAULT ''", "library_candidate": "TEXT"},
-                "tasks": {"finished": "INTEGER", "resumes": "INTEGER NOT NULL DEFAULT 0", "rule_pattern": "TEXT"},
+                "tasks": {"finished": "INTEGER", "resumes": "INTEGER NOT NULL DEFAULT 0", "rule_pattern": "TEXT", "payload": "TEXT"},
                 "rules": {"active": "INTEGER NOT NULL DEFAULT 1", "origin": "INTEGER", "created": "INTEGER",
                           "applied": "INTEGER NOT NULL DEFAULT 0", "priority": "INTEGER NOT NULL DEFAULT 0"},
             }
@@ -477,6 +477,8 @@ class Organizer:
                     self.scan(task_id=task["id"])
             elif test_at_start:
                 status, detail = "skipped", "test_mode"
+            elif task["kind"] == "replace_hevc":
+                detail = replacements.execute(self, json.loads(task["payload"]), task["id"])
             elif task["kind"] == "apply_rule":
                 detail = self.apply_rule(task["rule_pattern"], task["id"])
             elif task["kind"] == "inventory":
@@ -1158,7 +1160,7 @@ class Organizer:
                 if actual[2] < self.min_bytes or (not packed and time.time_ns() - actual[3] < self.stability * 10**9):
                     return partial(self.record, source, display, "unknown", "incomplete_or_unstable", context)
                 files = self.rows("SELECT * FROM files WHERE source=? AND path=?", (source, display))
-                if files and json.loads(files[0]["fingerprint"]) == mark and files[0]["status"] in {"organized", "duplicate", "ignored"}:
+                if files and json.loads(files[0]["fingerprint"]) == mark and files[0]["status"] in {"organized", "duplicate", "ignored", "replaced"}:
                     return partial(self.record, source, display, files[0]["classification"], files[0]["status"], context)
                 with media.directory(root, path.parts[:-1]) as fd:
                     neighbors = sorted(os.listdir(fd))
@@ -1451,6 +1453,20 @@ class Organizer:
         pending = [row for row in self.pending_rule_files() if (row["source"], row["path"]) in scanned
                    and row["reason"] in {"review_required", "learned_rule"}]
         examples, occupied = self.inventory_rule_examples()
+        metadata_rules = {}
+        anchors = {}
+        if self.metadata:
+            for row in self.rows("SELECT path FROM inventory"):
+                path = Path(row["path"])
+                if len(path.parts) != 3:
+                    continue
+                folder = triage.SEASON.fullmatch(path.parts[1])
+                _, _, parsed = triage.media_name(path)
+                if folder and int(folder[1]) and parsed.get("episode"):
+                    title = triage.normalized(parsed.get("title", ""))
+                    if title:
+                        anchors.setdefault(title, set()).add((path.parts[0], int(folder[1])))
+        priority = self.metadata_priority()["series"] if anchors else []
         for criteria, (placement, _) in examples.items():
             if len(criteria) != 3:
                 continue
@@ -1471,7 +1487,33 @@ class Organizer:
             pattern = self.observed_rule_key(criteria)
             absolute = criteria[2] == -1
             evidence = examples.get(criteria if absolute else (criteria[0], criteria[2]))
+            if not evidence and priority and pattern not in candidates and criteria not in observed:
+                title = parsed.get("title", "")
+                key = criteria[0]
+                lookup = (key, criteria[2])
+                # Only query potential continuations of titles already in the local library.
+                prefixes = key.split()
+                known_prefix = any(" ".join(prefixes[:end]) in anchors for end in range(1, len(prefixes) + 1))
+                if known_prefix and lookup not in metadata_rules:
+                    query = f"{title} Season {criteria[2]}" if not absolute and key in anchors else title
+                    metadata_rules[lookup] = self.metadata.season_destination(query, priority, anchors, cache=self)
+                match = metadata_rules.get(lookup)
+                if match:
+                    folder, season, provider, identity, count = match
+                    if 1 < season <= 99 and (absolute or criteria[2] == season) and (not count or parsed["episode"] <= count):
+                        season_folders = [path for path in occupied if path.parts[0] == folder
+                                          and int(triage.SEASON.fullmatch(path.parts[1])[1]) == season]
+                        if len(season_folders) <= 1:
+                            destination = season_folders[0] if season_folders else Path(folder, f"Season {season:02d}")
+                            candidates[pattern] = {"title": folder, "season": season, "season_folder": destination.name,
+                                                   "library_example": None, "learned_from": provider,
+                                                   "metadata_id": identity, "episode_limit": count}
             if not evidence or (absolute and pattern not in candidates) or (not absolute and criteria in observed):
+                learned = candidates.get(pattern)
+                if learned and learned.get("learned_from") in {"anidb", "anilist"}:
+                    destination = Path(learned["title"], learned["season_folder"])
+                    if (not learned["episode_limit"] or parsed["episode"] <= learned["episode_limit"]) and parsed["episode"] not in occupied.get(destination, set()):
+                        eligible_absolute.setdefault((pattern, parsed["episode"]), []).append(row["id"])
                 continue
             placement, template = evidence
             season = int(triage.SEASON.fullmatch(placement.parts[1])[1])
@@ -1489,8 +1531,13 @@ class Organizer:
         activated = self.activate_observed_rules(candidates)
         if activated:
             allowed = {ids[0] for ids in eligible_absolute.values() if len(ids) == 1}
-            eligible = [row for row in pending if self.observed_criteria(Path(row["path"]))[2] != -1
-                        or row["id"] in allowed]
+            eligible = []
+            for row in pending:
+                criteria = self.observed_criteria(Path(row["path"]))
+                decision = candidates.get(self.observed_rule_key(criteria), {})
+                needs_unique = criteria[2] == -1 or decision.get("learned_from") in {"anidb", "anilist"}
+                if not needs_unique or row["id"] in allowed:
+                    eligible.append(row)
             self.apply_rule_set(activated, eligible, task_id, torrents, automatic=True)
 
     def apply_rule(self, pattern, task_id):

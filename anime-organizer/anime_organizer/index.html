@@ -16,6 +16,7 @@
       <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" id="analysis-tab" data-bs-target="#overview" aria-controls="overview">Análise</button>
       <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#review">Triagem</button>
       <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#collection">Biblioteca</button>
+      <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" id="replacements-tab" data-bs-target="#replacements" aria-controls="replacements">Substituições</button>
       <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" id="logs-tab" data-bs-target="#logs" aria-controls="logs">Logs</button>
       <button class="nav-link" type="button" role="tab" data-bs-toggle="pill" id="settings-tab" data-bs-target="#settings" aria-controls="settings">Configuração</button>
     </nav>
@@ -146,6 +147,22 @@
         <section class="panel"><div class="d-flex justify-content-between gap-2 flex-wrap"><h2>Biblioteca organizada</h2>
           <button class="btn btn-outline-secondary" data-op="/api/rag/sync" id="sync">Exportar Markdown</button></div>
           <div id="library"></div>
+        </section>
+      </div>
+      <div class="tab-pane" id="replacements" role="tabpanel" aria-labelledby="replacements-tab">
+        <section class="panel">
+          <h2>Substituições por HEVC</h2>
+          <p>Selecione as versões que deseja copiar. O arquivo anterior fica guardado como backup na pasta da temporada.</p>
+          <form id="replacement-search" class="row g-2 mb-3">
+            <div class="col"><input class="form-control" name="q" type="search" aria-label="Buscar anime ou arquivo" placeholder="Anime ou arquivo"></div>
+            <div class="col-auto"><button class="btn btn-outline-secondary">Buscar</button></div>
+          </form>
+          <p id="replacement-status" role="status"></p>
+          <div id="replacement-rows"></div>
+          <div class="d-flex flex-wrap gap-2">
+            <button class="btn btn-outline-secondary" type="button" id="replacement-prev" hidden>Anterior</button>
+            <button class="btn btn-outline-secondary" type="button" id="replacement-next" hidden>Próxima</button>
+          </div>
         </section>
       </div>
       <div class="tab-pane" id="logs" role="tabpanel" aria-labelledby="logs-tab">
@@ -646,7 +663,9 @@ async function refresh() {
     const observed = rule.pattern.startsWith('observed:');
     const [sourceTitle, group, sourceSeason] = observed ? JSON.parse(rule.pattern.slice('observed:'.length)) : [];
     const criterion = observed ? [sourceTitle, group, sourceSeason < 0 ? 'Episódios sem temporada no nome' : 'Temporada ' + sourceSeason].filter(Boolean).join(' · ') : rule.pattern;
-    const type = decision.learned_from === 'sha256' ? 'Aprendida automaticamente por SHA-256' :
+    const type = decision.learned_from === 'anidb' ? 'Aprendida via AniDB' :
+      decision.learned_from === 'anilist' ? 'Aprendida via AniList' :
+      decision.learned_from === 'sha256' ? 'Aprendida automaticamente por SHA-256' :
       decision.learned_from === 'inventory' ? 'Aprendida automaticamente pelo inventário' :
       observed ? 'Observada na biblioteca' : rule.origin ? 'Ensinada' : 'Manual';
     const state = rule.suggested ? (rule.ambiguous ? 'Destinos conflitantes' : rule.verified ? 'Sugestão por SHA-256' : 'Sugestão por amostra')
@@ -732,7 +751,7 @@ async function loadSimulation(append=false) {
   }
 }
 byId('simulation-more').onclick = () => loadSimulation(true).catch(error => byId('notice').textContent = error.message);
-const jobKinds = {apply_rule:'Aplicação de regra',scan:'Varredura', inventory:'Inventário', export:'Exportação'};
+const jobKinds = {replace_hevc:'Substituição HEVC',apply_rule:'Aplicação de regra',scan:'Varredura', inventory:'Inventário', export:'Exportação'};
 const jobStates = {queued:'Na fila', running:'Em andamento', done:'Concluído', failed:'Falhou', skipped:'Ignorado', cancelled:'Cancelada'};
 
 function renderQueue(tasks) {
@@ -766,7 +785,7 @@ function renderQueue(tasks) {
 async function refreshQueue() {
   renderQueue(await api('/api/tasks?active=true'));
 }
-const phases = {learning_rules:'Aprendendo padrões da biblioteca', matching_rule:'Buscando arquivos da regra', applying_rule:'Aplicando regra', preparing:'Preparando', count_library:'Contando arquivos da biblioteca', inventory:'Inventariando biblioteca',
+const phases = {replacing_hevc:'Substituindo episódios selecionados',learning_rules:'Aprendendo padrões da biblioteca', matching_rule:'Buscando arquivos da regra', applying_rule:'Aplicando regra', preparing:'Preparando', count_library:'Contando arquivos da biblioteca', inventory:'Inventariando biblioteca',
   torrent_status:'Consultando torrents', count_sources:'Contando arquivos nas origens', scanning:'Priorizando arquivos novos', verifying_library:'Verificando candidatos na biblioteca',
   checking_checkpoint:'Conferindo ponto de retomada', writing_report:'Gerando o resultado esperado', exporting:'Exportando Markdown'};
 function duration(seconds) {
@@ -814,7 +833,7 @@ function runLine(row, parent) {
   if (row.resumes) details.push('Retomadas: ' + row.resumes);
   if (row.detail) details.push(row.detail);
   element('p', details.join(' · '), parent);
-  if (['scan','apply_rule'].includes(row.kind)) {
+  if (['scan','apply_rule','replace_hevc'].includes(row.kind)) {
     const button = element('button', 'Ver logs', parent);
     button.type = 'button';
     button.onclick = () => {
@@ -952,6 +971,80 @@ byId('more-logs').onclick = () => loadLibraryLogs(true);
 byId('logs-tab').addEventListener('shown.bs.tab', () => {
   if (!logFilters) loadLibraryLogs();
 });
+
+let replacementOffset = 0;
+let replacementQuery = '';
+let replacementRequest = 0;
+function readableSize(bytes) {
+  return new Intl.NumberFormat('pt-BR', {maximumFractionDigits:1}).format(bytes / (1024 * 1024)) + ' MiB';
+}
+async function loadReplacements() {
+  const request = ++replacementRequest;
+  const status = byId('replacement-status');
+  const list = byId('replacement-rows');
+  status.textContent = 'Buscando versões…';
+  try {
+    const query = new URLSearchParams({q:replacementQuery,offset:replacementOffset});
+    const [report, mode] = await Promise.all([api('/api/replacements?' + query), api('/api/status')]);
+    if (request !== replacementRequest) return;
+    list.replaceChildren();
+    const groups = new Map();
+    for (const row of report.items) {
+      const key = JSON.stringify([row.series,row.season]);
+      if (!groups.has(key)) groups.set(key,[]);
+      groups.get(key).push(row);
+    }
+    for (const rows of groups.values()) {
+      const card = element('article','',list);
+      const form = element('form','',card);
+      element('h3',rows[0].series + ' · ' + rows[0].season,form);
+      const selections = [];
+      for (const row of rows) {
+        const block = element('div','',form);
+        const input = field(block,'E' + row.episode + ' · Economiza ' + readableSize(row.old_bytes - row.new_bytes),'episode',false,'checkbox');
+        element('p',row.filename,block);
+        element('small',readableSize(row.old_bytes) + ' → ' + readableSize(row.new_bytes) +
+          (row.codec_verified ? ' · HEVC detectado' : ' · HEVC indicado pelo nome'),block);
+        input.disabled = mode.dry_run;
+        selections.push({input,row});
+      }
+      const submit = element('button','Substituir selecionados',form);
+      submit.disabled = mode.dry_run;
+      form.onsubmit = async event => {
+        event.preventDefault();
+        const items = selections.filter(item => item.input.checked).map(({row}) => ({
+          id:row.id, destination:row.destination, source_stamp:row.source_stamp, target_stamp:row.target_stamp
+        }));
+        if (!items.length) { status.textContent = 'Selecione ao menos um episódio.'; return; }
+        if (!confirm('Substituir os ' + items.length + ' arquivos selecionados? Os originais ficarão como backup.')) return;
+        submit.disabled = true;
+        try {
+          const task = await api('/api/replacements',{items});
+          status.textContent = 'Tarefa #' + task.id + ' na fila. Acompanhe em Análise.';
+          await refreshQueue();
+        } catch (error) {
+          status.textContent = error.message;
+          submit.disabled = false;
+        }
+      };
+    }
+    status.textContent = mode.dry_run ? 'Desative TESTE para substituir.' :
+      report.total ? report.total + ' versões encontradas.' : 'Nenhuma versão menor encontrada.';
+    byId('replacement-prev').hidden = replacementOffset === 0;
+    byId('replacement-next').hidden = replacementOffset + report.items.length >= report.total;
+  } catch (error) {
+    if (request === replacementRequest) status.textContent = error.message;
+  }
+}
+byId('replacements-tab').addEventListener('shown.bs.tab', loadReplacements);
+byId('replacement-search').onsubmit = event => {
+  event.preventDefault();
+  replacementQuery = event.currentTarget.q.value.trim();
+  replacementOffset = 0;
+  loadReplacements();
+};
+byId('replacement-prev').onclick = () => { replacementOffset = Math.max(0, replacementOffset - 50); loadReplacements(); };
+byId('replacement-next').onclick = () => { replacementOffset += 50; loadReplacements(); };
 
 const loadHistory = searchableLog('run', '/api/tasks/history', runLine);
 const loadAnalysis = searchableLog('analysis', '/api/analysis', analysisLine);
