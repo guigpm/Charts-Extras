@@ -91,26 +91,46 @@
           <button class="nav-link" id="review-other-tab" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#review-other" aria-controls="review-other" aria-selected="false">Outros</button>
           <button class="nav-link" id="review-decisions-tab" type="button" role="tab" data-bs-toggle="pill" data-bs-target="#review-decisions" aria-controls="review-decisions" aria-selected="false">Inclusões e exclusões</button>
         </div>
+        <section class="panel" id="triage-search-panel">
+          <form id="triage-search" class="row g-2 align-items-end">
+            <div class="col-12 col-md">
+              <label for="triage-query" class="form-label">Anime ou arquivo</label>
+              <input id="triage-query" class="form-control" type="search">
+            </div>
+            <div class="col-12 col-md" id="triage-novelty-field">
+              <label for="triage-novelty" class="form-label">O que mostrar</label>
+              <select id="triage-novelty" class="form-select">
+                <option value="all">Todos os animes</option>
+                <option value="episode">Episódios novos de animes da biblioteca</option>
+                <option value="season">Temporadas novas de animes da biblioteca</option>
+                <option value="series">Possíveis animes novos</option>
+              </select>
+            </div>
+            <div class="col-auto"><button class="btn btn-outline-secondary">Buscar</button></div>
+          </form>
+          <div class="d-flex flex-wrap align-items-center gap-2 mt-3">
+            <span id="triage-count" role="status"></span>
+            <button id="triage-prev" type="button" class="btn btn-outline-secondary" hidden>Anterior</button>
+            <button id="triage-next" type="button" class="btn btn-outline-secondary" hidden>Próxima</button>
+          </div>
+        </section>
         <div class="tab-content">
           <div class="tab-pane show active" id="review-anime" role="tabpanel" aria-labelledby="review-anime-tab" tabindex="0">
             <section class="panel" data-test-hidden><h2>Central de Resolução</h2><div id="approvals-anime"></div></section>
             <section class="panel" data-test-hidden><h2>Downloads</h2><div id="downloads-anime"></div></section>
             <section class="panel" data-test-review hidden><h2>Triagem do TESTE</h2><div id="test-triage-items-anime"></div>
-              <button type="button" class="btn btn-outline-secondary" data-test-triage-more hidden>Ver mais resultados</button>
             </section>
           </div>
           <div class="tab-pane" id="review-movie" role="tabpanel" aria-labelledby="review-movie-tab" tabindex="0">
             <section class="panel" data-test-hidden><h2>Central de Resolução</h2><div id="approvals-movie"></div></section>
             <section class="panel" data-test-hidden><h2>Downloads</h2><div id="downloads-movie"></div></section>
             <section class="panel" data-test-review hidden><h2>Triagem do TESTE</h2><div id="test-triage-items-movie"></div>
-              <button type="button" class="btn btn-outline-secondary" data-test-triage-more hidden>Ver mais resultados</button>
             </section>
           </div>
           <div class="tab-pane" id="review-other" role="tabpanel" aria-labelledby="review-other-tab" tabindex="0">
             <section class="panel" data-test-hidden><h2>Central de Resolução</h2><div id="approvals-other"></div></section>
             <section class="panel" data-test-hidden><h2>Downloads</h2><div id="downloads-other"></div></section>
             <section class="panel" data-test-review hidden><h2>Triagem do TESTE</h2><div id="test-triage-items-other"></div>
-              <button type="button" class="btn btn-outline-secondary" data-test-triage-more hidden>Ver mais resultados</button>
             </section>
           </div>
           <div class="tab-pane" id="review-decisions" role="tabpanel" aria-labelledby="review-decisions-tab" tabindex="0">
@@ -402,8 +422,53 @@ function showEmptyReviewGroups(groups, message) {
   }
 }
 
+const noveltyLabels = {episode:'Episódio novo', season:'Temporada nova', series:'Possível anime novo'};
+let triageGroup = 'anime';
+let triageOffset = 0;
+let triageQuery = '';
+let refreshSequence = 0;
+
+function triageCard(groups, row) {
+  const article = reviewCard(groups,row);
+  const details = element('details','',article);
+  const heading = element('summary','',details);
+  element('strong',row.title,heading);
+  const episode = row.episode ? (row.season ? 'T' + row.season + ' · ' : '') + 'E' + row.episode : '';
+  const label = [episode, noveltyLabels[row.novelty]].filter(Boolean).join(' · ');
+  if (label) element('small',' · ' + label,heading).className = 'text-body-secondary';
+  const body = element('div','',details);
+  body.className = 'mt-2';
+  element('p',row.origin + ' · ' + row.path,body);
+  return body;
+}
+
+function refreshTriage() {
+  return refresh().catch(error => byId('triage-count').textContent = error.message);
+}
+byId('triage-search').onsubmit = event => {
+  event.preventDefault();
+  triageQuery = byId('triage-query').value.trim();
+  triageOffset = 0;
+  refreshTriage();
+};
+byId('triage-novelty').onchange = () => byId('triage-search').requestSubmit();
+byId('triage-prev').onclick = () => { triageOffset = Math.max(0, triageOffset - 50); refreshTriage(); };
+byId('triage-next').onclick = () => { triageOffset += 50; refreshTriage(); };
+for (const group of ['anime','movie','other','decisions']) {
+  byId('review-' + group + '-tab').addEventListener('shown.bs.tab', () => {
+    byId('triage-search-panel').hidden = group === 'decisions';
+    byId('triage-novelty-field').hidden = group !== 'anime';
+    if (group === 'decisions') return;
+    if (triageGroup !== group) triageOffset = 0;
+    triageGroup = group;
+    refreshTriage();
+  });
+}
+
 async function refresh() {
+  const sequence = ++refreshSequence;
   const status = await api('/api/status');
+  if (sequence !== refreshSequence) return;
   const toggle = byId('toggle-test-mode');
   toggle.dataset.enabled = String(status.dry_run);
   toggle.textContent = status.dry_run ? 'Desativar TESTE' : 'Ativar TESTE';
@@ -414,19 +479,28 @@ async function refresh() {
   const mode = status.dry_run ? 'TESTE ativo · sem cópias' : status.automatic ? 'Cópia automática habilitada' : 'Gravação habilitada · cópia automática desativada';
   byId('status').textContent = mode + (counts ? ' · ' + counts : '');
   byId('sync').hidden = !status.rag;
+  const filters = new URLSearchParams({q:triageQuery,group:triageGroup,
+    novelty:byId('triage-novelty').value,offset:triageOffset});
   const sections = [
-    ['approvals','/api/approvals'], ['library','/api/animes'], ['tasks','/api/tasks?active=true'],
-    ['downloads','/api/downloads'], ['inventory','/api/inventory'], ['rules','/api/rules'],
+    ['triage-count','/api/triage?' + filters], ['library','/api/animes'], ['tasks','/api/tasks?active=true'],
+    ['inventory','/api/inventory'], ['rules','/api/rules'],
     ['content-decisions','/api/content-decisions']
   ];
   const results = await Promise.allSettled(sections.map(([,path]) => api(path)));
-  const [pending, library, tasks, downloads, inventory, rules, decisions] =
+  if (sequence !== refreshSequence) return;
+  const [triage, library, tasks, inventory, rules, decisions] =
     results.map(result => result.status === 'fulfilled' ? result.value : []);
   for (const id of ['library','tasks','inventory','rules','content-decisions']) byId(id).replaceChildren();
+  const rows = triage.items || [];
+  triageOffset = triage.offset ?? triageOffset;
+  byId('triage-count').textContent = triage.total
+    ? (triageOffset + 1) + '–' + (triageOffset + rows.length) + ' de ' + triage.total
+    : 'Nenhum resultado para estes filtros.';
+  byId('triage-prev').hidden = triageOffset === 0;
+  byId('triage-next').hidden = triageOffset + rows.length >= (triage.total || 0);
   const approvalGroups = reviewGroups('approvals');
-  for (const row of (status.dry_run ? [] : pending)) {
-    const card = reviewCard(approvalGroups, row);
-    element('p', row.path, card);
+  for (const row of (status.dry_run ? [] : rows.filter(row => row.id != null))) {
+    const card = triageCard(approvalGroups, row);
     element('small', row.classification, card);
     contentControls({...row, category:row.classification},card);
     const context = JSON.parse(row.context);
@@ -547,16 +621,21 @@ async function refresh() {
     } else contentControls(row,card);
   }
   const downloadGroups = reviewGroups('downloads');
-  for (const row of downloads) {
-    const card = reviewCard(downloadGroups, row);
-    element('p',row.category+' · '+row.path+' · '+row.reason,card);
-    if (!status.dry_run) contentControls(row,card);
-    if (row.category === 'archive' && row.reason !== 'archive_members_reviewed') {
-      element('p',row.path+' · '+row.reason,reviewCard(approvalGroups, row));
+  const testGroups = reviewGroups('test-triage-items');
+  for (const row of rows) {
+    if (status.dry_run) {
+      const card = triageCard(testGroups,row);
+      if (row.destination) element('p','Destino previsto · ' + row.destination,card);
+      element('p',resultReason[row.reason] || row.reason,card);
+      contentControls(row,card);
+    } else if (row.id == null) {
+      const card = triageCard(downloadGroups,row);
+      element('p',resultReason[row.reason] || row.reason,card);
+      contentControls(row,card);
     }
   }
-  showEmptyReviewGroups(approvalGroups, 'Nenhum arquivo aguardando aprovação.');
-  showEmptyReviewGroups(downloadGroups, 'Nenhum download nesta categoria.');
+  showEmptyReviewGroups(approvalGroups, 'Nenhum arquivo aguardando aprovação nesta página.');
+  showEmptyReviewGroups(downloadGroups, 'Nenhum outro download nesta página.');
   for (const row of inventory) element('p',row.path,byId('inventory'));
   const ruleList = byId('rules');
   if (status.dry_run && rules.length) element('p','Desative TESTE para editar, ativar ou aplicar regras.',ruleList);
@@ -604,7 +683,7 @@ async function refresh() {
     if (status.dry_run) card.querySelectorAll('input,button').forEach(control => control.disabled = true);
   }
   for (const row of library) element('p',row.destination,byId('library'));
-  if (results[3].status === 'fulfilled') renderQueue(tasks);
+  if (results[2].status === 'fulfilled') renderQueue(tasks);
   results.forEach((result, index) => {
     if (result.status === 'rejected') {
       element('p', result.reason.message, byId(sections[index][0])).className = 'text-body-secondary';
@@ -614,7 +693,6 @@ async function refresh() {
 let simulationOffset = 0;
 let simulationTask = null;
 let simulationTimer;
-let testReviewGroups;
 const resultStatus = {planned_copy:'Cópia prevista', review:'Revisar', blocked:'Bloqueado',
                       excluded:'Sem cópia', unchanged:'Sem alteração'};
 const resultReason = {candidate_in_library:'Já na biblioteca · amostras iguais', already_in_library:'Já está na biblioteca · SHA-256 igual',approval_required:'Requer aprovação', confirmed_active_rule:'Regra ativa e legenda confirmada',
@@ -631,11 +709,7 @@ async function loadSimulation(append=false) {
     report = await api('/api/simulation');
   }
   const list = byId('simulation-items');
-  if (!append || !testReviewGroups) {
-    list.replaceChildren();
-    testReviewGroups = reviewGroups('test-triage-items');
-    simulationOffset = 0;
-  }
+  if (!append) { list.replaceChildren(); simulationOffset = 0; }
   const task = report.task;
   simulationTask = task?.id;
   const summary = report.summary.map(row => (resultStatus[row.status] || row.status) + ' ' + row.count).join(' · ');
@@ -648,25 +722,16 @@ async function loadSimulation(append=false) {
     if (row.destination) element('p',(row.reason === 'already_in_library' ? 'Já na biblioteca: ' : row.reason === 'candidate_in_library' ? 'Já na biblioteca por amostra: ' : 'Destino previsto: ') + row.destination,card);
     element('small',resultReason[row.reason] || row.reason,card);
     showFolderMatches(row.folder_matches, card);
-    if (row.status !== 'unchanged') {
-      contentControls(row,card);
-      const review = reviewCard(testReviewGroups,row);
-      element('p',row.path,review);
-      element('small',resultReason[row.reason] || row.reason,review);
-      contentControls(row,review);
-    }
+    if (row.status !== 'unchanged') contentControls(row,card);
   }
   simulationOffset += report.items.length;
   const total = report.summary.reduce((sum,row) => sum + row.count,0);
   byId('simulation-more').hidden = simulationOffset >= total;
-  showEmptyReviewGroups(testReviewGroups, 'Nenhum resultado carregado para esta categoria.');
-  document.querySelectorAll('[data-test-triage-more]').forEach(button => button.hidden = simulationOffset >= total);
   if (task && ['queued','running'].includes(task.status)) {
     simulationTimer = setTimeout(() => loadSimulation().catch(() => {}), 2000);
   }
 }
 byId('simulation-more').onclick = () => loadSimulation(true).catch(error => byId('notice').textContent = error.message);
-document.querySelectorAll('[data-test-triage-more]').forEach(button => button.onclick = byId('simulation-more').onclick);
 const jobKinds = {apply_rule:'Aplicação de regra',scan:'Varredura', inventory:'Inventário', export:'Exportação'};
 const jobStates = {queued:'Na fila', running:'Em andamento', done:'Concluído', failed:'Falhou', skipped:'Ignorado', cancelled:'Cancelada'};
 
@@ -923,7 +988,7 @@ async function refreshProgress() {
     if (task && !running && lastFinished !== task.id) {
       lastFinished = task.id;
       await Promise.all([loadHistory(), loadAnalysis(), loadSimulation(), loadRecentAdditions()]);
-      await refreshQueue();
+      await refreshTriage();
     }
   } catch(error) {
     const phase = byId('job-phase');

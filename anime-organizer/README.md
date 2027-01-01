@@ -307,3 +307,9 @@ pendentes. Amostras e numeração absoluta continuam como sugestões.
 Em telas estreitas, caminhos e nomes longos quebram linha. Em **Logs**,
 os campos de cada evento ficam empilhados para permitir leitura vertical.
 No computador, os eventos continuam em uma tabela.
+
+A busca da **Triagem** pesquisa título, arquivo e origem em toda a lista.
+Em **Animes**, é possível mostrar episódios novos de uma temporada
+existente, temporadas novas de um anime da biblioteca ou possíveis animes
+novos. Cada resultado abre os detalhes ao selecionar o título. A busca
+e os filtros funcionam também no modo TESTE.

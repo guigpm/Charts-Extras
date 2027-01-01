@@ -857,6 +857,33 @@ class OrganizerTest(unittest.TestCase):
             self.assertIn(path, {row["path"] for row in client.get("/api/approvals", auth=credentials).json()})
             self.assertEqual(list(self.library.iterdir()), [])
 
+    def test_triage_search_and_novelty_filter_before_pagination(self):
+        existing = self.library / "Anime/Season 01"
+        existing.mkdir(parents=True)
+        (existing / "Anime - S01E03.mkv").write_bytes(b"existing episode")
+        (self.source / "Anime S02E01.mkv").write_bytes(b"new season")
+        for number in range(55):
+            (self.source / f"New Saga {number:02d} S01E01.mkv").write_bytes(f"new {number}".encode())
+        app = self.organizer(dry=False)
+        app.scan()
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(app, credentials, False)) as client:
+            def search(**params):
+                response = client.get("/api/triage", params=params, auth=credentials)
+                self.assertEqual(response.status_code, 200, response.text)
+                return response.json()
+
+            self.assertEqual([row["filename"] for row in search(novelty="episode")["items"]], [self.original.name])
+            self.assertEqual([row["filename"] for row in search(novelty="season")["items"]], ["Anime S02E01.mkv"])
+            self.assertEqual(search(novelty="series")["total"], 55)
+            self.assertEqual(len(search(novelty="series", offset=50)["items"]), 5)
+            result = search(q="new saga 54", novelty="series")
+            self.assertEqual([row["filename"] for row in result["items"]], ["New Saga 54 S01E01.mkv"])
+            app.set_test_mode(True)
+            app.enqueue("scan", dry=True)
+            app.step()
+            self.assertEqual([row["filename"] for row in search(novelty="season")["items"]], ["Anime S02E01.mkv"])
+
     def test_review_groups_distinguish_episode_movie_and_unknown(self):
         example = {
             "[BakeSubs] Kami no Tou Ouji no Kikan - 25 [1080p][1D17E9CE].mkv": "anime",

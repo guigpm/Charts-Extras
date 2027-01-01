@@ -24,7 +24,7 @@ from .organizer import MAX_SCAN_WORKERS, Organizer, sqlite_busy
 from .media import safe_component
 from .torrents import TorrentInventory
 from .metadata import MetadataSources
-from .triage import SEASON, media_name, review_group
+from .triage import SEASON, media_name, normalized, review_group
 
 
 basic = HTTPBasic()
@@ -372,6 +372,98 @@ def create_app(organizer=None, credentials=None, start_worker=True):
                              WHERE ?='' OR d.category=? ORDER BY d.updated DESC,d.path LIMIT 100 OFFSET ?""",
                           (category, category, max(0, offset)))
         return add_review_groups(rows, state)
+
+    @app.get("/api/triage")
+    def triage_items(q: str = "", group: Literal["anime", "movie", "other"] = "anime",
+                     novelty: Literal["all", "episode", "season", "series"] = "all",
+                     offset: int = 0, state: Organizer = Depends(auth)):
+        if state.dry:
+            rows = state.rows("""SELECT s.source,s.path,s.category,s.status,s.reason,s.destination,s.folder_matches,
+                                        c.category AS manual_category
+                                 FROM simulation_results s LEFT JOIN content_decisions c USING(source,path)
+                                 WHERE s.task=(SELECT id FROM tasks WHERE kind='scan' AND dry=1 AND status!='cancelled'
+                                     ORDER BY status='running' DESC,status!='queued' DESC,id DESC LIMIT 1)
+                                 AND s.status!='unchanged' ORDER BY s.source,s.path""")
+        else:
+            rows = state.rows("""SELECT f.id,f.source,f.path,f.suggestion,f.evidence,f.bytes,f.classification,
+                                        f.classification AS category,f.context,c.category AS manual_category,NULL AS reason
+                                 FROM files f LEFT JOIN content_decisions c USING(source,path)
+                                 WHERE f.status='pending'
+                                 UNION ALL
+                                 SELECT NULL,d.source,d.path,NULL,d.evidence,NULL,d.category,d.category,NULL,c.category,d.reason
+                                 FROM downloads d LEFT JOIN content_decisions c USING(source,path)
+                                 WHERE NOT EXISTS(SELECT 1 FROM files f WHERE f.source=d.source AND f.path=d.path)
+                                 ORDER BY id DESC,path""")
+        inventory = {}
+        aliases = {}
+        for entry in state.rows("SELECT path FROM inventory"):
+            path = Path(entry["path"])
+            if len(path.parts) < 3:
+                continue
+            folder = path.parts[0]
+            seasons = inventory.setdefault(folder, {})
+            _, _, parsed = media_name(path)
+            for title in (folder, parsed.get("title", "")):
+                if title:
+                    aliases.setdefault(normalized(title), set()).add(folder)
+            season = SEASON.fullmatch(path.parts[1])
+            if season:
+                episodes = seasons.setdefault(int(season[1]), set())
+                if parsed.get("episode") and parsed.get("season") == int(season[1]):
+                    episodes.add(parsed["episode"])
+        patterns = state.library_patterns() if group == "anime" else {}
+        query_words = normalized(q).split()
+        labels = {str(root): f"Origem {number}" for number, root in enumerate(state.sources, 1)}
+        found = []
+        for row in rows:
+            category = row["manual_category"] or row["category"]
+            if review_group(row["path"], category, state.videos) != group:
+                continue
+            path = Path(row["path"].rsplit(" :: ", 1)[-1])
+            _, _, parsed = media_name(path)
+            context = json.loads(row.get("context") or "{}")
+            decision = json.loads(row.get("suggestion") or "{}")
+            if group == "anime" and decision:
+                decision = state.apply_library_pattern(path, decision, context, patterns)
+            matches = context.get("folder_matches") or json.loads(row.get("folder_matches") or "[]")
+            title = decision.get("title") or parsed.get("title") or path.stem
+            season = decision.get("season", parsed.get("season"))
+            episode = decision.get("episode", parsed.get("episode"))
+            destinations = aliases.get(normalized(title), set())
+            if row.get("destination"):
+                destinations = {Path(row["destination"]).parts[0]}
+            elif decision.get("library_match"):
+                example = next((item for item in context.get("candidates", []) if item["id"] == decision["library_match"]), None)
+                if example:
+                    destinations = {example["title"]}
+            elif not destinations and matches:
+                destinations = {match["title"] for match in matches}
+            bucket = "unknown"
+            if group == "anime":
+                if not destinations:
+                    bucket = "series" if parsed.get("title") and inventory else "unknown"
+                elif len(destinations) == 1 and season and episode:
+                    existing = inventory.get(next(iter(destinations)))
+                    if existing is None:
+                        bucket = "series"
+                    elif season not in existing:
+                        bucket = "season"
+                    elif episode not in existing[season] and existing[season]:
+                        bucket = "episode"
+            if group == "anime" and novelty != "all" and bucket != novelty:
+                continue
+            origin = labels.get(row["source"], "Origem anterior")
+            searchable = normalized(" ".join([row["path"], title, origin, *destinations]))
+            if any(word not in searchable for word in query_words):
+                continue
+            row.update(review_group=group, novelty=bucket, title=title, season=season, episode=episode,
+                       filename=path.name, origin=origin)
+            if row.get("suggestion"):
+                row.update(suggestion=json.dumps(decision), context=json.dumps(context))
+            found.append(row)
+        last_page = max(0, len(found) - 1) // 50 * 50
+        start = min(max(0, offset), last_page)
+        return {"items": found[start:start + 50], "total": len(found), "offset": start}
 
     @app.get("/api/metadata/settings")
     def get_metadata_settings(request: Request, state: Organizer = Depends(auth)):
