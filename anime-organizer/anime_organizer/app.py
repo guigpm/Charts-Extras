@@ -746,6 +746,33 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             state.audit(identity, "filesystem_conflict", type(error).__name__, operation="manual")
             raise HTTPException(409, "Filesystem operation failed. Check space, permissions and destination.") from error
 
+    @app.post("/api/ai/test")
+    def test_ai(state: Organizer = Depends(auth)):
+        agent = state.identity_agent
+        if agent is None:
+            raise HTTPException(409, "Preencha a URL e o modelo na seção Ai do chart.")
+        try:
+            answer = agent.validate("Anime Fixture", {"title": "Anime Fixture", "aliases": ["Anime Fixture"]},
+                                    ["Anime Fixture"])
+        except httpx.TimeoutException as error:
+            raise HTTPException(504, "O agente excedeu o tempo limite configurado.") from error
+        except httpx.HTTPStatusError as error:
+            status = error.response.status_code
+            messages = {
+                401: "A chave foi recusada. Confira AI_API_KEY no Secret.",
+                403: "O Gateway recusou o acesso. Confira a autorização da chave para o alias.",
+                404: "Endpoint ou modelo indisponível. Confira a URL terminada em /v1 e o alias.",
+                429: "O agente limitou as requisições. Tente novamente mais tarde.",
+            }
+            raise HTTPException(502, messages.get(status, f"O agente retornou HTTP {status}.")) from error
+        except httpx.RequestError as error:
+            raise HTTPException(502, "Não foi possível conectar ao agente. Confira a URL e a rede.") from error
+        except (ValueError, TypeError, KeyError, IndexError) as error:
+            raise HTTPException(502, "O agente respondeu, mas não retornou JSON compatível.") from error
+        if answer.get("result") != "existing" or type(answer.get("index")) is not int or answer["index"] != 0:
+            raise HTTPException(502, "O agente respondeu, mas falhou no teste de identificação.")
+        return {"model": agent.model}
+
     @app.post("/api/approvals/{identity}/suggest")
     def suggest(identity: int, state: Organizer = Depends(operational)):
         endpoint = os.getenv("AI_BASE_URL", "").rstrip("/")

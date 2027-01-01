@@ -1080,6 +1080,31 @@ class OrganizerTest(unittest.TestCase):
         self.assertFalse((existing / "Anime - S01E02.mkv").exists())
         self.assertEqual(app.rows("SELECT pattern FROM rules"), [])
 
+    def test_agent_diagnostics_in_test_mode(self):
+        app = self.organizer()
+        credentials = ("admin", "test-only-credential")
+        with TestClient(create_app(app, credentials, False)) as client:
+            def test_connection():
+                return client.post("/api/ai/test", auth=credentials, json={})
+
+            app.identity_agent = None
+            self.assertEqual(test_connection().status_code, 409)
+            for code in (200, 401, 403, 404):
+                def respond(request):
+                    self.assertEqual(request.headers["Authorization"], "Bearer synthetic")
+                    self.assertEqual(request.url.path, "/v1/chat/completions")
+                    return httpx.Response(code, json={"choices": [{"message": {
+                        "content": '{"result":"existing","index":0}'}}]})
+                app.identity_agent = identity.Agent("http://test/v1", "fixture", "synthetic",
+                                                    transport=httpx.MockTransport(respond))
+                response = test_connection()
+                if code == 200:
+                    self.assertEqual(response.json(), {"model": "fixture"})
+                else:
+                    self.assertEqual(response.status_code, 502)
+                    self.assertNotIn("synthetic", response.text)
+            self.assertEqual(app.rows("SELECT * FROM tasks"), [])
+
     def test_identity_agent_supports_romaji_names_and_ranks_new_releases(self):
         self.original.unlink()
         self.assertEqual(identity.folder_name("Re:Zero kara Hajimeru Isekai Seikatsu", "Re:Zero", ["Re:Zero"]),

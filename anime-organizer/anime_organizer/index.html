@@ -249,6 +249,12 @@
           <p class="text-body-secondary">Na busca de pastas, tem prioridade a primeira fonte da sua lista que encontrar uma correspondência.</p>
           <div id="metadata-settings"></div>
         </section>
+        <section class="panel">
+          <h2>Agente de IA</h2>
+          <p>Verifique a conexão, a autorização do modelo e a resposta usada para validar aliases.</p>
+          <button class="btn btn-outline-secondary" type="button" id="test-ai">Testar agente</button>
+          <p class="mt-2 mb-0" id="test-ai-result" role="status"></p>
+        </section>
         <section class="panel"><h2>Regras e sugestões</h2><div id="rules"></div></section>
       </div>
     </div>
@@ -1092,6 +1098,21 @@ async function refreshProgress() {
     setTimeout(refreshProgress, 1500);
   }
 }
+byId('test-ai').onclick = async event => {
+  const button = event.currentTarget;
+  const result = byId('test-ai-result');
+  button.disabled = true;
+  result.textContent = 'Enviando consulta de teste…';
+  try {
+    const report = await api('/api/ai/test', {});
+    result.textContent = 'Teste passou · Modelo ' + report.model + ' validou o título de teste.';
+  } catch (error) {
+    result.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+};
+
 async function act(path, body={}, onSaved) {
   try { await api(path, body); onSaved?.(); await Promise.all([refresh(), loadSimulation(), loadRecentAdditions()]); byId('notice').textContent = path === '/api/content-decisions' ? 'Classificação salva. Faça uma nova varredura para atualizar a fila operacional.' : 'Operação registrada.'; }
   catch(error){byId('notice').textContent = error.message;}

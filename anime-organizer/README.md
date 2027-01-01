@@ -346,3 +346,7 @@ quando disponíveis, depois áudio japonês e faixas adicionais em
 português e inglês. Empates usam o tamanho e uma ordenação estável.
 Uma colisão com episódio já presente fica para revisão. As
 substituições HEVC continuam manuais.
+
+Em **Configuração → Agente de IA**, use **Testar agente** para validar o
+endpoint, a autorização e o formato de resposta com um título fictício.
+Funciona com TESTE ativo e não enfileira varreduras nem cópias.
