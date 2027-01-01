@@ -95,8 +95,7 @@ class MetadataLookup(BaseModel):
 class ReplacementSelection(BaseModel):
     id: int = Field(ge=1)
     destination: str = Field(max_length=4096)
-    source_stamp: list[int] = Field(min_length=4, max_length=4)
-    target_stamp: list[int] = Field(min_length=4, max_length=4)
+    revision: str = Field(max_length=512)
 
 
 class ReplacementRequest(BaseModel):
@@ -480,7 +479,7 @@ def create_app(organizer=None, credentials=None, start_worker=True):
     @app.get("/api/replacements")
     def list_replacements(q: str = "", offset: int = 0, state: Organizer = Depends(auth)):
         rows, total = replacements.candidates(state, q, max(0, offset))
-        return {"items": [{key: value for key, value in row.items() if key not in {"source", "path"}}
+        return {"items": [{key: value for key, value in row.items() if key not in {"source", "path", "source_stamp", "target_stamp"}}
                           for row in rows], "total": total}
 
     @app.post("/api/replacements", status_code=202)

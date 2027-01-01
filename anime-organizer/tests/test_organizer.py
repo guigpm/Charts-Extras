@@ -1126,7 +1126,7 @@ class OrganizerTest(unittest.TestCase):
             listed = client.get("/api/replacements", auth=credentials)
             self.assertEqual(listed.status_code, 200, listed.text)
             row = listed.json()["items"][0]
-            selected = {key: row[key] for key in ("id", "destination", "source_stamp", "target_stamp")}
+            selected = {key: row[key] for key in ("id", "destination", "revision")}
             state.set_test_mode(True)
             self.assertEqual(client.post("/api/replacements", auth=credentials, json={"items": [selected]}).status_code, 409)
             state.set_test_mode(False)

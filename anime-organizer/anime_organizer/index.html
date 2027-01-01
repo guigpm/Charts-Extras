@@ -1013,7 +1013,7 @@ async function loadReplacements() {
       form.onsubmit = async event => {
         event.preventDefault();
         const items = selections.filter(item => item.input.checked).map(({row}) => ({
-          id:row.id, destination:row.destination, source_stamp:row.source_stamp, target_stamp:row.target_stamp
+          id:row.id, destination:row.destination, revision:row.revision
         }));
         if (!items.length) { status.textContent = 'Selecione ao menos um episódio.'; return; }
         if (!confirm('Substituir os ' + items.length + ' arquivos selecionados? Os originais ficarão como backup.')) return;

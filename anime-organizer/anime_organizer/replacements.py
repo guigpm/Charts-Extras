@@ -75,6 +75,7 @@ def candidates(state, query="", offset=0, ids=None):
             continue
         result.append({"id": row["id"], "source": row["source"], "filename": path.name, "path": row["path"],
                        "destination": str(target), "source_stamp": incoming, "target_stamp": old,
+                       "revision": json.dumps([incoming, old], separators=(",", ":")),
                        "series": target.parts[0], "season": target.parts[1], "episode": episode,
                        "old_bytes": old[2], "new_bytes": incoming[2], "codec_verified": "hevc" in codecs})
     result.sort(key=lambda row: (row["series"].casefold(), row["season"], row["episode"], row["new_bytes"], row["id"]))
