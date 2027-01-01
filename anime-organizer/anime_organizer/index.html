@@ -645,7 +645,7 @@ async function refresh() {
     const decision = JSON.parse(rule.decision);
     const observed = rule.pattern.startsWith('observed:');
     const [sourceTitle, group, sourceSeason] = observed ? JSON.parse(rule.pattern.slice('observed:'.length)) : [];
-    const criterion = observed ? [sourceTitle, group, sourceSeason < 0 ? 'Numeração absoluta' : 'Temporada ' + sourceSeason].filter(Boolean).join(' · ') : rule.pattern;
+    const criterion = observed ? [sourceTitle, group, sourceSeason < 0 ? 'Episódios sem temporada no nome' : 'Temporada ' + sourceSeason].filter(Boolean).join(' · ') : rule.pattern;
     const type = decision.learned_from === 'sha256' ? 'Aprendida automaticamente por SHA-256' :
       decision.learned_from === 'inventory' ? 'Aprendida automaticamente pelo inventário' :
       observed ? 'Observada na biblioteca' : rule.origin ? 'Ensinada' : 'Manual';

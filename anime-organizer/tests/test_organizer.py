@@ -1080,6 +1080,40 @@ class OrganizerTest(unittest.TestCase):
         self.assertFalse((existing / "Anime - S01E02.mkv").exists())
         self.assertEqual(app.rows("SELECT pattern FROM rules"), [])
 
+    def test_absolute_release_learns_season_from_manually_organized_files(self):
+        destination = self.library / "Tougen Anki/S02 - CR"
+        destination.mkdir(parents=True)
+
+        def name(number, release="WEB-DL AVC", crc="E1994172"):
+            return f"[Erai-raws] Tougen Anki - Nikko Kegon no Taki-hen - {number:02d} [1080p CR {release} AAC][MultiSub][{crc}].mkv"
+
+        for episode in (9, 10):
+            (destination / name(episode)).write_bytes(f"existing {episode}".encode())
+        app = self.organizer(dry=False, auto=True)
+        app.scan()
+        self.assertEqual(app.rows("SELECT active FROM rules"), [{"active": 1}])
+        matching = self.source / name(11)
+        matching.write_bytes(b"matching existing release")
+        variant = self.source / name(11, "WEBRip HEVC")
+        variant.write_bytes(b"different release")
+        app.scan()
+        rules = app.rows("SELECT pattern,decision,active FROM rules")
+        self.assertEqual(len(rules), 1)
+        decision = json.loads(rules[0]["decision"])
+        self.assertEqual((decision["season"], decision["season_folder"], rules[0]["active"]), (2, "S02 - CR", 1))
+        copies = list(destination.glob("* - 11 *"))
+        self.assertEqual([copy.read_bytes() for copy in copies], [matching.read_bytes()])
+        self.assertTrue(app.rows("SELECT id FROM files WHERE status='pending' AND path=?", (variant.name,)))
+
+        conflict = self.library / "Tougen Anki/S03 - CR"
+        conflict.mkdir()
+        (conflict / name(12)).write_bytes(b"conflicting season example")
+        new = self.source / name(13)
+        new.write_bytes(b"ambiguous season")
+        app.scan()
+        self.assertFalse(list(destination.glob("* - 13 *")))
+        self.assertTrue(app.rows("SELECT id FROM files WHERE status='pending' AND path=?", (new.name,)))
+
     def test_automatic_learning_uses_verified_pair_in_same_scan(self):
         existing = self.library / "Anime remapped/S01"
         existing.mkdir(parents=True)

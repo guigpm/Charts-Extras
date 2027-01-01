@@ -313,3 +313,9 @@ Em **Animes**, é possível mostrar episódios novos de uma temporada
 existente, temporadas novas de um anime da biblioteca ou possíveis animes
 novos. Cada resultado abre os detalhes ao selecionar o título. A busca
 e os filtros funcionam também no modo TESTE.
+
+A automação também aprende a temporada a partir de episódios já organizados
+manualmente. Para nomes sem marcador de temporada, procura pelo menos dois
+episódios do mesmo título e grupo com o mesmo padrão em uma única pasta.
+Quando houver variantes, copia apenas se houver uma versão compatível
+com o padrão já usado. Conflitos continuam na Triagem.

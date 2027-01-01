@@ -1372,29 +1372,37 @@ class Organizer:
 
     def inventory_rule_examples(self):
         seasons = {}
-        for entry in self.rows("SELECT path FROM inventory"):
+        occupied = {}
+        for entry in self.rows("SELECT path FROM inventory ORDER BY path"):
             example = Path(entry["path"])
             if len(example.parts) != 3:
                 continue
-            _, _, parsed = triage.media_name(example)
+            _, group, parsed = triage.media_name(example)
             title = triage.normalized(parsed.get("title", ""))
-            season = parsed.get("season")
             folder = triage.SEASON.fullmatch(example.parts[1])
-            if not title or not season or not folder or int(folder[1]) != season or not parsed.get("episode") or parsed.get("kind"):
+            episode = parsed.get("episode")
+            if not folder or not episode or parsed.get("kind"):
+                continue
+            season = int(folder[1])
+            occupied.setdefault(example.parent, set()).add(episode)
+            explicit = parsed.get("season")
+            if not title or not season or (explicit is not None and explicit != season):
+                continue
+            if explicit is None and (parsed.get("numbering") != "absolute" or not group):
                 continue
             try:
                 template = triage.existing_name(example, season, 1)
             except ValueError:
                 continue
-            key = (title, season)
-            seasons.setdefault(key, []).append((example, parsed["episode"], template))
+            key = (title, explicit) if explicit is not None else (title, group, -1)
+            seasons.setdefault(key, []).append((example, episode, template))
         examples = {}
         for key, entries in seasons.items():
             folders = {row[0].parent for row in entries}
             templates = {row[2] for row in entries}
             if len(folders) == len(templates) == 1 and len({row[1] for row in entries}) >= 2:
-                examples[key] = str(entries[0][0])
-        return examples
+                examples[key] = (entries[0][0], entries[0][2])
+        return examples, occupied
 
     @serialized_write
     def activate_observed_rules(self, candidates):
@@ -1442,24 +1450,48 @@ class Organizer:
         scanned = {(str(root), str(path)) for root, path in files}
         pending = [row for row in self.pending_rule_files() if (row["source"], row["path"]) in scanned
                    and row["reason"] in {"review_required", "learned_rule"}]
-        examples = self.inventory_rule_examples()
+        examples, occupied = self.inventory_rule_examples()
+        for criteria, (placement, _) in examples.items():
+            if len(criteria) != 3:
+                continue
+            if any(item["folder"] != str(placement.parent) for item in observed.get(criteria, [])):
+                continue
+            season = int(triage.SEASON.fullmatch(placement.parts[1])[1])
+            candidates[self.observed_rule_key(criteria)] = {
+                "title": placement.parts[0], "season": season, "season_folder": placement.parts[1],
+                "library_example": str(placement), "learned_from": "inventory",
+            }
+        eligible_absolute = {}
         for row in pending:
             path = Path(row["path"])
             _, _, parsed = triage.media_name(path)
-            if not parsed.get("season") or not parsed.get("episode") or parsed.get("kind"):
+            if not parsed.get("episode") or parsed.get("kind"):
                 continue
             criteria = self.observed_criteria(path)
             pattern = self.observed_rule_key(criteria)
-            example = examples.get((criteria[0], criteria[2]))
-            if not example or criteria in observed or pattern in candidates:
+            absolute = criteria[2] == -1
+            evidence = examples.get(criteria if absolute else (criteria[0], criteria[2]))
+            if not evidence or (absolute and pattern not in candidates) or (not absolute and criteria in observed):
                 continue
-            placement = Path(example)
-            candidates[pattern] = {"title": placement.parts[0], "season": criteria[2],
-                                   "season_folder": placement.parts[1], "library_example": example,
-                                   "learned_from": "inventory"}
+            placement, template = evidence
+            season = int(triage.SEASON.fullmatch(placement.parts[1])[1])
+            if not absolute:
+                candidates.setdefault(pattern, {"title": placement.parts[0], "season": season,
+                                                "season_folder": placement.parts[1], "library_example": str(placement),
+                                                "learned_from": "inventory"})
+            elif parsed["episode"] not in occupied[placement.parent]:
+                try:
+                    incoming = triage.existing_name(placement.with_name(path.name), season, 1)
+                except ValueError:
+                    continue
+                if incoming == template:
+                    eligible_absolute.setdefault((pattern, parsed["episode"]), []).append(row["id"])
         activated = self.activate_observed_rules(candidates)
         if activated:
-            self.apply_rule_set(activated, pending, task_id, torrents, automatic=True)
+            allowed = {ids[0] for ids in eligible_absolute.values() if len(ids) == 1}
+            eligible = [row for row in pending if self.observed_criteria(Path(row["path"]))[2] != -1
+                        or row["id"] in allowed]
+            self.apply_rule_set(activated, eligible, task_id, torrents, automatic=True)
 
     def apply_rule(self, pattern, task_id):
         rules = self.rows("SELECT decision FROM rules WHERE pattern=? AND active=1", (pattern,))
