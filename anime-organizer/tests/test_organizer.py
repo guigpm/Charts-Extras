@@ -1113,6 +1113,9 @@ class OrganizerTest(unittest.TestCase):
                 def respond(request):
                     self.assertEqual(request.headers["Authorization"], "Bearer synthetic")
                     self.assertEqual(request.url.path, "/v1/chat/completions")
+                    inputs = json.loads(json.loads(request.content)["messages"][-1]["content"])
+                    self.assertIn(inputs["incoming"], inputs["catalog"]["aliases"])
+                    self.assertEqual(len(inputs["library_candidates"]), 2)
                     return httpx.Response(code, json={"choices": [{"message": {
                         "content": '{"result":"existing","index":0}'}}]})
                 app.identity_agent = identity.Agent("http://test/v1", "fixture", "synthetic",
@@ -1123,6 +1126,12 @@ class OrganizerTest(unittest.TestCase):
                 else:
                     self.assertEqual(response.status_code, 502)
                     self.assertNotIn("synthetic", response.text)
+            app.identity_agent.transport = httpx.MockTransport(lambda request: httpx.Response(200, json={
+                "choices": [{"message": {"content": '{"result":"uncertain","index":null}'}}]
+            }))
+            response = test_connection()
+            self.assertEqual(response.status_code, 502)
+            self.assertIn("como incerto", response.json()["detail"])
             self.assertEqual(app.rows("SELECT * FROM tasks"), [])
 
     def test_identity_agent_supports_romaji_names_and_ranks_new_releases(self):

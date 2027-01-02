@@ -752,8 +752,9 @@ def create_app(organizer=None, credentials=None, start_worker=True):
         if agent is None:
             raise HTTPException(409, "Preencha a URL e o modelo na seção Ai do chart.")
         try:
-            answer = agent.validate("Anime Fixture", {"title": "Anime Fixture", "aliases": ["Anime Fixture"]},
-                                    ["Anime Fixture"])
+            answer = agent.validate("Gochiusa", {"title": "Gochuumon wa Usagi Desu ka?",
+                                                  "aliases": ["Gochiusa"], "format": "TV"},
+                                    ["Gochuumon wa Usagi Desu ka - Gochiusa", "Tougen Anki"])
         except httpx.TimeoutException as error:
             raise HTTPException(504, "O agente excedeu o tempo limite configurado.") from error
         except httpx.HTTPStatusError as error:
@@ -771,8 +772,12 @@ def create_app(organizer=None, credentials=None, start_worker=True):
             raise HTTPException(502, "O modelo atingiu o limite antes de concluir o JSON.") from error
         except (ValueError, TypeError, KeyError, IndexError) as error:
             raise HTTPException(502, "O agente respondeu, mas não retornou JSON compatível.") from error
-        if answer.get("result") != "existing" or type(answer.get("index")) is not int or answer["index"] != 0:
-            raise HTTPException(502, "O agente respondeu, mas falhou no teste de identificação.")
+        if answer["result"] == "uncertain":
+            raise HTTPException(502, "Conexão e JSON válidos. O modelo marcou o alias de teste como incerto.")
+        if answer["result"] == "new":
+            raise HTTPException(502, "Conexão e JSON válidos. O modelo classificou o alias de teste como anime novo.")
+        if answer["index"] != 0:
+            raise HTTPException(502, "Conexão e JSON válidos. O modelo selecionou o anime errado no teste.")
         return {"model": agent.model}
 
     @app.post("/api/approvals/{identity}/suggest")
