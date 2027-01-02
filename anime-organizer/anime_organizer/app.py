@@ -765,8 +765,10 @@ def create_app(organizer=None, credentials=None, start_worker=True):
                 429: "O agente limitou as requisições. Tente novamente mais tarde.",
             }
             raise HTTPException(502, messages.get(status, f"O agente retornou HTTP {status}.")) from error
-        except httpx.RequestError as error:
+        except (httpx.RequestError, httpx.InvalidURL) as error:
             raise HTTPException(502, "Não foi possível conectar ao agente. Confira a URL e a rede.") from error
+        except identity.IncompleteIdentityResponse as error:
+            raise HTTPException(502, "O modelo atingiu o limite antes de concluir o JSON.") from error
         except (ValueError, TypeError, KeyError, IndexError) as error:
             raise HTTPException(502, "O agente respondeu, mas não retornou JSON compatível.") from error
         if answer.get("result") != "existing" or type(answer.get("index")) is not int or answer["index"] != 0:

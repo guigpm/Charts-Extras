@@ -1080,6 +1080,26 @@ class OrganizerTest(unittest.TestCase):
         self.assertFalse((existing / "Anime - S01E02.mkv").exists())
         self.assertEqual(app.rows("SELECT pattern FROM rules"), [])
 
+    def test_agent_requests_structured_json_and_accepts_wrapped_fallback(self):
+        calls = []
+
+        def respond(request):
+            calls.append(json.loads(request.content))
+            if len(calls) == 1:
+                return httpx.Response(400)
+            return httpx.Response(200, json={"choices": [{"message": {
+                "content": '<think></think>\n```json\n{"result":"existing","index":0}\n```'}}]})
+
+        agent = identity.Agent("http://test/v1", "fixture", transport=httpx.MockTransport(respond))
+        self.assertEqual(agent.validate("Anime", {}, ["Anime"]), {"result": "existing", "index": 0})
+        self.assertEqual(calls[0]["response_format"], {"type": "json_object"})
+        self.assertNotIn("response_format", calls[1])
+        agent.transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"choices": [
+            {"finish_reason": "length", "message": {"content": ""}}
+        ]}))
+        with self.assertRaises(identity.IncompleteIdentityResponse):
+            agent.validate("Anime", {}, ["Anime"])
+
     def test_agent_diagnostics_in_test_mode(self):
         app = self.organizer()
         credentials = ("admin", "test-only-credential")
